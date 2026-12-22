@@ -1,0 +1,1143 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  Copy,
+  Crown,
+  Eye,
+  HeartPulse,
+  LayoutPanelLeft,
+  Loader2,
+  Lock,
+  LogOut,
+  Map as MapIcon,
+  RefreshCw,
+  ScrollText,
+  Settings2,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Unlock,
+  UserPlus,
+  Users,
+  Wifi,
+  WifiOff,
+  Wrench,
+  X,
+} from 'lucide-react';
+import type {
+  AllySummary,
+  Character,
+  HealthLabel,
+  LockStatus,
+  Room,
+  RoomRulesConfig,
+  RoomSettings,
+} from '../types';
+import { resolveRulesConfig } from '../lib/rulesConfig';
+import { api, type CharacterPatch } from '../lib/supabase';
+import {
+  WOUND_PRESETS,
+  createWoundsFromSchema,
+  getBaseDamage,
+  getHealthLabel,
+  getHealthLabelPt,
+} from '../lib/rules/wounds';
+import { useRoom } from '../store/RoomContext';
+import { CharacterSheet } from '../features/sheet/CharacterSheet';
+import { SceneBoard } from '../features/map/SceneBoard';
+import { SceneStudio } from '../features/studio/SceneStudio';
+import { RulesPresetsPanel } from './RulesPresetsPanel';
+
+type ShellView = 'main' | 'board' | 'studio' | 'rules' | 'table';
+type GmInterfaceMode = 'gm' | 'player' | 'split';
+
+const GM_MODE_STORAGE_KEY = 'stand_vtt_gm_interface_mode';
+
+const MODE_LABELS = {
+  roleplay: 'Roleplay',
+  modo_a: 'Modo A',
+  modo_b: 'Modo B (Combate)',
+} as const;
+
+const LOCK_LABELS: Record<LockStatus, string> = {
+  draft: 'Rascunho',
+  locked: 'Travada',
+  unlocked: 'Liberada',
+};
+
+const HEALTH_BADGE_CLASS: Record<HealthLabel, string> = {
+  healthy: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
+  light: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+  moderate: 'border-orange-500/40 bg-orange-500/10 text-orange-300',
+  severe: 'border-red-500/40 bg-red-500/10 text-red-300',
+  out: 'border-red-500/60 bg-red-500/20 text-red-200',
+};
+
+const ROOM_SETTING_TOGGLES: ReadonlyArray<{
+  key: keyof RoomSettings;
+  label: string;
+  desc: string;
+}> = [
+  {
+    key: 'players_edit_cosmetics',
+    label: 'Permitir cosméticos com ficha travada',
+    desc: 'Libera retrato, arte do Stand, aparência e biografia.',
+  },
+  {
+    key: 'show_ally_health',
+    label: 'Mostrar saúde dos aliados',
+    desc: 'Exibe o rótulo (Ileso/Leve/Moderado/Grave) aos jogadores.',
+  },
+  {
+    key: 'free_roll_enabled',
+    label: 'Rolagem livre fora de combate',
+    desc: 'Permite rolar dados mesmo sem Pedido de Teste.',
+  },
+];
+
+function loadGmInterfaceMode(): GmInterfaceMode {
+  try {
+    const raw = window.localStorage.getItem(GM_MODE_STORAGE_KEY);
+    if (raw === 'gm' || raw === 'player' || raw === 'split') return raw;
+  } catch {
+    // Ignora caso localStorage esteja indisponível
+  }
+  return 'gm';
+}
+
+function saveGmInterfaceMode(mode: GmInterfaceMode) {
+  try {
+    window.localStorage.setItem(GM_MODE_STORAGE_KEY, mode);
+  } catch {
+    // Ignora caso localStorage esteja indisponível
+  }
+}
+
+function buildDefaultHumanStats(cfg: RoomRulesConfig) {
+  const min = cfg.human_stats_min;
+  const max = cfg.human_stats_max;
+  const target = cfg.human_stats_sum;
+
+  if (min <= 2 && max >= 2 && target === 6) {
+    return { fisico: 2, mente: 2, presenca: 2 };
+  }
+
+  const vals = [min, min, min];
+  let rem = Math.max(0, target - min * 3);
+  let i = 0;
+
+  while (rem > 0 && i < 100) {
+    const idx = i % 3;
+    if (vals[idx] < max) {
+      vals[idx] += 1;
+      rem -= 1;
+    }
+    i += 1;
+  }
+
+  return { fisico: vals[0], mente: vals[1], presenca: vals[2] };
+}
+
+export function LobbyShell() {
+  const {
+    session,
+    snapshot,
+    realtimeStatus,
+    isLoading,
+    leaveRoom,
+    refreshSnapshot,
+    setSnapshot,
+    error,
+  } = useRoom();
+
+  const [copied, setCopied] = useState(false);
+  const [view, setView] = useState<ShellView>('main');
+  const [gmMode, setGmMode] = useState<GmInterfaceMode>(() => loadGmInterfaceMode());
+  const [selectedCharId, setSelectedCharId] = useState<string | null>(null);
+  const [savingSettingKey, setSavingSettingKey] = useState<keyof RoomSettings | null>(null);
+  const [quickLockId, setQuickLockId] = useState<string | null>(null);
+  const [isCreatingGmpc, setIsCreatingGmpc] = useState(false);
+  const [splitRulesOpen, setSplitRulesOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const participantsById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof snapshot>['participants'][number]>();
+    if (!snapshot) return map;
+    for (const p of snapshot.participants) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [snapshot]);
+
+  const ownCharacter = useMemo<Character | null>(() => {
+    if (!snapshot) return null;
+    if (snapshot.my_character) return snapshot.my_character;
+    return snapshot.all_characters.find((c) => c.participant_id === snapshot.me.id) ?? null;
+  }, [snapshot]);
+
+  const otherCharacters = useMemo<Character[]>(() => {
+    if (!snapshot) return [];
+    return snapshot.all_characters.filter((c) => c.participant_id !== snapshot.me.id);
+  }, [snapshot]);
+
+  const visibleAllies = useMemo<AllySummary[]>(() => {
+    if (!snapshot) return [];
+    const filtered = snapshot.ally_summaries.filter((a) => a.participant_id !== snapshot.me.id);
+    if (snapshot.me.role !== 'gm' || filtered.length > 0) return filtered;
+
+    return otherCharacters.map((c) => {
+      const owner = participantsById.get(c.participant_id);
+      return {
+        participant_id: c.participant_id,
+        character_id: c.id,
+        nick: owner?.nick ?? 'Jogador',
+        color: owner?.color ?? '#7c3aed',
+        char_name: c.core_data.char_name,
+        stand_name: c.core_data.stand_name,
+        portrait_url:
+          typeof c.optional_data.portrait_url === 'string'
+            ? c.optional_data.portrait_url
+            : null,
+        health_state: getHealthLabel(c.wounds),
+      } as AllySummary;
+    });
+  }, [snapshot, otherCharacters, participantsById]);
+
+  const rulesConfig = useMemo<RoomRulesConfig>(
+    () => resolveRulesConfig(snapshot?.room.rules_config),
+    [snapshot?.room.rules_config],
+  );
+
+  if (!snapshot || !session) return null;
+
+  const { room, me, participants, all_characters } = snapshot;
+  const rulePresets = snapshot.rule_presets ?? [];
+  const isGm = me.role === 'gm';
+  const effectiveMode: GmInterfaceMode = isGm ? gmMode : 'player';
+  const creds = {
+    room_code: session.room_code,
+    session_token: session.session_token,
+  };
+
+  const selectedCharacter = selectedCharId
+    ? (all_characters.find((c) => c.id === selectedCharId) ?? null)
+    : null;
+
+  function changeGmMode(next: GmInterfaceMode) {
+    setGmMode(next);
+    saveGmInterfaceMode(next);
+    setActionError(null);
+    setSplitRulesOpen(false);
+    if (next === 'player') {
+      setSelectedCharId(null);
+    }
+    setView('main');
+  }
+
+  async function handleCopyCode() {
+    try {
+      await navigator.clipboard.writeText(room.code);
+      setCopied(true);
+    } catch {
+      // Ignora erro caso clipboard esteja bloqueado no contexto
+    }
+  }
+
+  function handleRoomUpdated(updatedRoom: Room) {
+    if (!snapshot) return;
+    setSnapshot({
+      ...snapshot,
+      room: updatedRoom,
+    });
+  }
+
+  function handleRulesConfigUpdated(nextRulesConfig: RoomRulesConfig) {
+    if (!snapshot) return;
+    setSnapshot({
+      ...snapshot,
+      room: {
+        ...snapshot.room,
+        rules_config: nextRulesConfig,
+      },
+    });
+  }
+
+  async function handleRefreshVoid() {
+    await refreshSnapshot(false);
+  }
+
+  function handleCharacterSaved(updated: Character) {
+    if (!snapshot) return;
+    const existsInAll = snapshot.all_characters.some((c) => c.id === updated.id);
+    const nextAll = existsInAll
+      ? snapshot.all_characters.map((c) => (c.id === updated.id ? updated : c))
+      : [...snapshot.all_characters, updated];
+
+    const nextMy =
+      updated.participant_id === snapshot.me.id || snapshot.my_character?.id === updated.id
+        ? updated
+        : snapshot.my_character;
+
+    setSnapshot({
+      ...snapshot,
+      my_character: nextMy,
+      all_characters: nextAll,
+    });
+  }
+
+  async function handleCreateGmCharacter(openAsPlayer = false) {
+    if (!isGm || isCreatingGmpc || !snapshot) return;
+    setIsCreatingGmpc(true);
+    setActionError(null);
+    try {
+      const patch: CharacterPatch = {
+        kakugo: 0,
+        pocket_items: [],
+        campaign_notes: '',
+        wounds: createWoundsFromSchema(rulesConfig.default_wounds_schema ?? WOUND_PRESETS.standard),
+        core_data: {
+          char_name: me.nick,
+          human_stats: buildDefaultHumanStats(rulesConfig),
+          stand_name: '',
+          morphology: '',
+          era: '',
+          max_zone: 'colado',
+          reflex_damage: 'sim',
+          stats: {
+            poder: 'C',
+            velocidade: 'C',
+            alcance: 'D',
+            durabilidade: 'C',
+            precisao: 'C',
+            potencial: 'B',
+          },
+          stat_anchors: {},
+          base_damage: getBaseDamage('C'),
+          main_ability_name: '',
+          main_ability_summary: '',
+        },
+        optional_data: {},
+      };
+
+      const created = await api.saveCharacter(creds, me.id, patch, false);
+      handleCharacterSaved(created);
+      if (openAsPlayer) {
+        changeGmMode('player');
+      } else if (gmMode === 'gm') {
+        setSelectedCharId(created.id);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Não foi possível criar a ficha do Mestre.';
+      setActionError(
+        msg.includes('Ficha não encontrada') || msg.includes('CHARACTER_NOT_FOUND')
+          ? 'O banco ainda não cria ficha automaticamente para o Mestre (save_character retornou CHARACTER_NOT_FOUND).'
+          : msg,
+      );
+    } finally {
+      setIsCreatingGmpc(false);
+    }
+  }
+
+  async function handleToggleSetting(key: keyof RoomSettings) {
+    if (!isGm || savingSettingKey || !snapshot) return;
+    setSavingSettingKey(key);
+    setActionError(null);
+    try {
+      const currentValue = Boolean(room.settings[key]);
+      const updatedRoom = await api.gmUpdateRoomState(creds, {
+        settings: {
+          ...room.settings,
+          [key]: !currentValue,
+        },
+      });
+      handleRoomUpdated(updatedRoom);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Erro ao atualizar configuração da sala.');
+    } finally {
+      setSavingSettingKey(null);
+    }
+  }
+
+  async function handleQuickLock(ch: Character) {
+    if (!isGm || quickLockId) return;
+    setQuickLockId(ch.id);
+    setActionError(null);
+    try {
+      const nextStatus: LockStatus = ch.lock_status === 'locked' ? 'unlocked' : 'locked';
+      const updated = await api.gmSetCharacterLock(creds, ch.id, nextStatus);
+      handleCharacterSaved(updated);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Erro ao alterar trava da ficha.');
+    } finally {
+      setQuickLockId(null);
+    }
+  }
+
+  function renderCreateGmpcCard(compact = false) {
+    return (
+      <section
+        className={`rounded-2xl border border-amber-500/35 bg-amber-500/5 ${
+          compact ? 'p-4' : 'p-6'
+        }`}
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <h2 className="flex items-center gap-2 text-sm font-bold text-amber-200">
+              <Sparkles className="h-4 w-4 text-amber-400" />
+              Jogar também como Jogador (Mestre-Jogador)
+            </h2>
+            <p className="text-xs text-zinc-300/90">
+              Crie sua própria ficha para jogar junto da mesa mantendo todos os privilégios e
+              controles de Mestre ativos o tempo todo.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={isCreatingGmpc}
+            onClick={() => void handleCreateGmCharacter(!compact)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-bold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-50"
+          >
+            {isCreatingGmpc ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <UserPlus className="h-3.5 w-3.5" />
+            )}
+            Criar Minha Ficha
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  function renderOwnSheet() {
+    if (!ownCharacter) {
+      return isGm ? (
+        renderCreateGmpcCard(false)
+      ) : (
+        <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-sm text-zinc-400">
+          Carregando sua ficha... Clique no botão de atualizar se demorar.
+        </section>
+      );
+    }
+
+    return (
+      <CharacterSheet
+        character={ownCharacter}
+        ownerNick={me.nick}
+        ownerColor={me.color}
+        role={me.role}
+        isOwner
+        settings={room.settings}
+        rulesConfig={rulesConfig}
+        creds={creds}
+        onSaved={handleCharacterSaved}
+      />
+    );
+  }
+
+  function renderRoomSettingsCard(compact = false) {
+    return (
+      <section
+        className={`space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 ${
+          compact ? 'p-4' : 'p-5'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 text-sm font-bold text-zinc-100">
+            <Settings2 className="h-4 w-4 text-amber-400" />
+            Opções Rápidas da Sala
+          </h2>
+          {isGm && effectiveMode === 'split' && (
+            <button
+              type="button"
+              onClick={() => setSplitRulesOpen(true)}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-300 transition hover:bg-amber-500/20"
+            >
+              <SlidersHorizontal className="h-3 w-3" />
+              Regras
+            </button>
+          )}
+        </div>
+        <div className="space-y-2">
+          {ROOM_SETTING_TOGGLES.map((item) => {
+            const active = Boolean(room.settings[item.key]);
+            return (
+              <button
+                key={item.key}
+                type="button"
+                disabled={savingSettingKey === item.key}
+                onClick={() => void handleToggleSetting(item.key)}
+                className={`flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition ${
+                  active
+                    ? 'border-amber-500/40 bg-amber-500/10'
+                    : 'border-zinc-800 bg-zinc-950/60 hover:border-zinc-700'
+                }`}
+              >
+                <div>
+                  <p className="text-xs font-semibold text-zinc-100">{item.label}</p>
+                  {!compact && <p className="mt-0.5 text-[11px] text-zinc-400">{item.desc}</p>}
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                    active ? 'bg-amber-400 text-zinc-950' : 'bg-zinc-800 text-zinc-400'
+                  }`}
+                >
+                  {savingSettingKey === item.key ? '...' : active ? 'ON' : 'OFF'}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
+    );
+  }
+
+  function renderParticipantsCard(compact = false) {
+    return (
+      <section
+        className={`rounded-2xl border border-zinc-800 bg-zinc-900/70 ${
+          compact ? 'p-4' : 'p-5'
+        }`}
+      >
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="flex items-center gap-2 text-sm font-bold text-zinc-100">
+            <Users className="h-4 w-4 text-amber-400" />
+            Participantes ({participants.length})
+          </h2>
+          <span className="text-xs text-zinc-500">
+            Você: <strong className="text-zinc-200">{me.nick}</strong>
+          </span>
+        </div>
+
+        <ul className="space-y-2">
+          {participants.map((p) => (
+            <li
+              key={p.id}
+              className={`flex items-center justify-between rounded-xl border px-3 py-2 text-sm ${
+                p.id === me.id
+                  ? 'border-amber-500/40 bg-amber-500/5'
+                  : 'border-zinc-800 bg-zinc-950/60'
+              }`}
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: p.color }} />
+                <span className="font-medium text-zinc-100">{p.nick}</span>
+                {p.role === 'gm' && (
+                  <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                    <Crown className="h-3 w-3" />
+                    Mestre
+                  </span>
+                )}
+              </div>
+              {p.has_pin && (
+                <span
+                  className="inline-flex items-center gap-1 text-[11px] text-zinc-400"
+                  title="Protegido com PIN"
+                >
+                  <Shield className="h-3 w-3" />
+                  PIN
+                </span>
+              )}
+            </li>
+          ))}
+        </ul>
+      </section>
+    );
+  }
+
+  function renderAlliesCard() {
+    return (
+      <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-5">
+        <h2 className="text-sm font-bold text-zinc-100">
+          Aliados na Mesa ({visibleAllies.length})
+        </h2>
+
+        {visibleAllies.length === 0 ? (
+          <p className="text-xs text-zinc-400">Nenhum outro jogador na sala ainda.</p>
+        ) : (
+          <ul className="space-y-2.5">
+            {visibleAllies.map((ally) => (
+              <li
+                key={ally.participant_id}
+                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+              >
+                <div className="flex items-center gap-3">
+                  {ally.portrait_url ? (
+                    <img
+                      src={ally.portrait_url}
+                      alt={ally.char_name || ally.nick}
+                      className="h-10 w-10 rounded-full object-cover"
+                    />
+                  ) : (
+                    <span
+                      className="flex h-10 w-10 items-center justify-center rounded-full text-xs font-black text-zinc-950"
+                      style={{ backgroundColor: ally.color }}
+                    >
+                      {(ally.char_name || ally.nick).slice(0, 2).toUpperCase()}
+                    </span>
+                  )}
+                  <div>
+                    <p className="text-sm font-semibold text-zinc-100">
+                      {ally.char_name || ally.nick}
+                    </p>
+                    <p className="text-xs text-zinc-400">
+                      {ally.stand_name || 'Stand oculto'} • {ally.nick}
+                    </p>
+                  </div>
+                </div>
+
+                {room.settings.show_ally_health && ally.health_state && (
+                  <span
+                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${HEALTH_BADGE_CLASS[ally.health_state]}`}
+                  >
+                    {getHealthLabelPt(ally.health_state)}
+                  </span>
+                )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+    );
+  }
+
+  function renderCharacterCard(ch: Character, opts?: { highlightSelf?: boolean; compact?: boolean }) {
+    const owner = participantsById.get(ch.participant_id);
+    const health = getHealthLabel(ch.wounds);
+    const isActiveInSplit = effectiveMode === 'split' && selectedCharId === ch.id;
+
+    return (
+      <article
+        key={ch.id}
+        className={`space-y-3 rounded-2xl border p-4 ${
+          opts?.highlightSelf
+            ? 'border-amber-500/40 bg-amber-500/5'
+            : isActiveInSplit
+              ? 'border-sky-500/50 bg-sky-500/5'
+              : 'border-zinc-800 bg-zinc-900/70'
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="space-y-0.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span
+                className="h-2.5 w-2.5 rounded-full"
+                style={{ backgroundColor: owner?.color || '#7c3aed' }}
+              />
+              <h3 className="text-sm font-bold text-zinc-100">
+                {ch.core_data.char_name || owner?.nick || 'Sem nome'}
+              </h3>
+              {opts?.highlightSelf && (
+                <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-amber-300">
+                  Meu Personagem
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-zinc-400">
+              Stand:{' '}
+              <span className="text-amber-300">{ch.core_data.stand_name || 'Não definido'}</span>
+              {owner && !opts?.highlightSelf ? ` • ${owner.nick}` : ''}
+            </p>
+          </div>
+
+          <span className="rounded-full border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[11px] font-semibold text-zinc-300">
+            {LOCK_LABELS[ch.lock_status]}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${HEALTH_BADGE_CLASS[health]}`}
+          >
+            <HeartPulse className="h-3 w-3" />
+            {getHealthLabelPt(health)}
+          </span>
+          <span className="rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-[11px] font-semibold text-purple-300">
+            Kakugo: {ch.kakugo}/{rulesConfig.kakugo_max}
+          </span>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              if (opts?.highlightSelf && effectiveMode === 'split') {
+                setSelectedCharId(null);
+              } else {
+                setSelectedCharId(ch.id);
+              }
+            }}
+            className="flex-1 rounded-xl bg-amber-400 px-3 py-2 text-xs font-bold text-zinc-950 transition hover:bg-amber-300"
+          >
+            {opts?.highlightSelf && effectiveMode === 'split' ? 'Focar Minha Ficha' : 'Abrir Ficha'}
+          </button>
+
+          {opts?.highlightSelf && !opts.compact && (
+            <button
+              type="button"
+              onClick={() => changeGmMode('player')}
+              className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-zinc-950 px-3 py-2 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/15"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              Visão Jogador
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={quickLockId === ch.id}
+            onClick={() => void handleQuickLock(ch)}
+            className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs font-semibold text-zinc-300 transition hover:border-zinc-500 disabled:opacity-50"
+            title={ch.lock_status === 'locked' ? 'Destravar ficha' : 'Travar ficha'}
+          >
+            {quickLockId === ch.id ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : ch.lock_status === 'locked' ? (
+              <Unlock className="h-3.5 w-3.5" />
+            ) : (
+              <Lock className="h-3.5 w-3.5" />
+            )}
+            {ch.lock_status === 'locked' ? 'Liberar' : 'Travar'}
+          </button>
+        </div>
+      </article>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+      <header className="sticky top-0 z-20 border-b border-zinc-800 bg-zinc-950/90 backdrop-blur">
+        <div
+          className={`mx-auto flex flex-wrap items-center justify-between gap-3 px-4 py-3 ${
+            effectiveMode === 'split' ? 'max-w-360' : 'max-w-6xl'
+          }`}
+        >
+          <div>
+            <h1 className="text-base font-bold text-zinc-50">{room.name}</h1>
+            <div className="flex items-center gap-2 text-xs text-zinc-400">
+              <button
+                type="button"
+                onClick={() => void handleCopyCode()}
+                className="inline-flex items-center gap-1 rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-amber-300 transition hover:bg-zinc-700"
+                title="Copiar código da sala"
+              >
+                {room.code}
+                {copied ? (
+                  <Check className="h-3 w-3 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+              </button>
+              <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-zinc-300">
+                {MODE_LABELS[room.mode]}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {isGm && (
+              <div
+                className="inline-flex rounded-lg border border-zinc-700 bg-zinc-900 p-0.5"
+                role="group"
+                aria-label="Alternar interface Mestre e Jogador"
+              >
+                <button
+                  type="button"
+                  onClick={() => changeGmMode('gm')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    gmMode === 'gm'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  <Crown className="h-3 w-3" />
+                  Mestre
+                </button>
+                <button
+                  type="button"
+                  onClick={() => changeGmMode('player')}
+                  className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+                    gmMode === 'player'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  <Eye className="h-3 w-3" />
+                  Jogador
+                </button>
+                <button
+                  type="button"
+                  onClick={() => changeGmMode('split')}
+                  className={`hidden items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition xl:inline-flex ${
+                    gmMode === 'split'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                  title="Jogar e mestrar lado a lado"
+                >
+                  <LayoutPanelLeft className="h-3 w-3" />
+                  Lado a Lado
+                </button>
+              </div>
+            )}
+
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium ${
+                realtimeStatus === 'connected'
+                  ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                  : realtimeStatus === 'error'
+                    ? 'border-red-500/40 bg-red-500/10 text-red-300'
+                    : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+              }`}
+            >
+              {realtimeStatus === 'connected' ? (
+                <Wifi className="h-3.5 w-3.5" />
+              ) : (
+                <WifiOff className="h-3.5 w-3.5" />
+              )}
+              {realtimeStatus === 'connected'
+                ? 'Ao vivo'
+                : realtimeStatus === 'connecting'
+                  ? 'Conectando'
+                  : realtimeStatus === 'error'
+                    ? 'Erro Realtime'
+                    : 'Offline'}
+            </span>
+
+            <button
+              type="button"
+              onClick={() => void handleRefreshVoid()}
+              disabled={isLoading}
+              className="rounded-lg border border-zinc-700 bg-zinc-900 p-2 text-zinc-300 transition hover:border-zinc-500 hover:text-white disabled:opacity-50"
+              title="Atualizar sala"
+            >
+              <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
+            </button>
+
+            <button
+              type="button"
+              onClick={leaveRoom}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-300 transition hover:border-red-500/50 hover:text-red-300"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              Sair
+            </button>
+          </div>
+        </div>
+
+        {effectiveMode !== 'split' && (
+          <div className="mx-auto flex max-w-6xl flex-wrap gap-1 px-4 pb-2.5">
+            <button
+              type="button"
+              onClick={() => setView('main')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                view === 'main'
+                  ? 'bg-zinc-800 text-amber-300'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+              }`}
+            >
+              <ScrollText className="h-3.5 w-3.5" />
+              {effectiveMode === 'gm' ? `Fichas (${all_characters.length})` : 'Minha Ficha'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setView('board')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                view === 'board'
+                  ? 'bg-zinc-800 text-amber-300'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+              }`}
+            >
+              <MapIcon className="h-3.5 w-3.5" />
+              Tabuleiro
+            </button>
+
+            {isGm && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setView('studio')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    view === 'studio'
+                      ? 'bg-zinc-800 text-amber-300'
+                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                  }`}
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  Estúdio
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setView('rules')}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                    view === 'rules'
+                      ? 'bg-zinc-800 text-amber-300'
+                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                  }`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  Regras & Presets
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setView('table')}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                view === 'table'
+                  ? 'bg-zinc-800 text-amber-300'
+                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+              }`}
+            >
+              <Users className="h-3.5 w-3.5" />
+              {effectiveMode === 'gm'
+                ? 'Mesa & Opções'
+                : `Mesa & Aliados (${visibleAllies.length})`}
+            </button>
+          </div>
+        )}
+      </header>
+
+      <main
+        className={`mx-auto space-y-5 px-4 py-6 ${
+          effectiveMode === 'split' ? 'max-w-360' : 'max-w-6xl'
+        }`}
+      >
+        {(error || actionError) && (
+          <div className="flex items-start gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-4 py-3 text-sm text-red-200">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+            <span>{actionError || error}</span>
+          </div>
+        )}
+
+        {isGm && effectiveMode === 'player' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/5 px-3.5 py-2 text-xs text-amber-200">
+            <span className="inline-flex items-center gap-1.5">
+              <Crown className="h-3.5 w-3.5 text-amber-400" />
+              Interface de Jogador ativa — você continua com privilégios totais de Mestre.
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => changeGmMode('split')}
+                className="hidden rounded-lg border border-amber-500/40 bg-zinc-950 px-2.5 py-1 text-[11px] font-semibold text-amber-300 transition hover:bg-amber-500/15 xl:inline-flex"
+              >
+                Abrir Lado a Lado
+              </button>
+              <button
+                type="button"
+                onClick={() => changeGmMode('gm')}
+                className="rounded-lg bg-amber-400 px-2.5 py-1 text-[11px] font-bold text-zinc-950 transition hover:bg-amber-300"
+              >
+                Painel Mestre
+              </button>
+            </div>
+          </div>
+        )}
+
+        {effectiveMode !== 'split' && view === 'board' && (
+          <SceneBoard
+            creds={creds}
+            isGm={isGm}
+            scene={snapshot.active_scene}
+            tokens={snapshot.tokens}
+            myCharacter={ownCharacter}
+            rulesConfig={rulesConfig}
+            onRefresh={handleRefreshVoid}
+            onOpenStudio={isGm ? () => setView('studio') : undefined}
+          />
+        )}
+
+        {effectiveMode !== 'split' && view === 'studio' && isGm && (
+          <SceneStudio
+            creds={creds}
+            roomId={room.id}
+            scenes={snapshot.all_scenes}
+            activeSceneId={room.active_scene_id}
+            onRefresh={handleRefreshVoid}
+            onOpenBoard={() => setView('board')}
+          />
+        )}
+
+        {effectiveMode !== 'split' && view === 'rules' && isGm && (
+          <RulesPresetsPanel
+            creds={creds}
+            room={room}
+            presets={rulePresets}
+            onRoomUpdated={handleRoomUpdated}
+            onRulesConfigUpdated={handleRulesConfigUpdated}
+            onPresetsRefresh={handleRefreshVoid}
+          />
+        )}
+
+        {effectiveMode === 'split' && (
+          <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+            <div className="min-w-0 space-y-4">
+              {selectedCharacter && selectedCharacter.participant_id !== me.id ? (
+                <CharacterSheet
+                  character={selectedCharacter}
+                  ownerNick={participantsById.get(selectedCharacter.participant_id)?.nick}
+                  ownerColor={participantsById.get(selectedCharacter.participant_id)?.color}
+                  role={me.role}
+                  isOwner={false}
+                  settings={room.settings}
+                  rulesConfig={rulesConfig}
+                  creds={creds}
+                  onSaved={handleCharacterSaved}
+                  onBack={() => setSelectedCharId(null)}
+                />
+              ) : (
+                renderOwnSheet()
+              )}
+            </div>
+
+            <aside className="space-y-4">
+              <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
+                <div className="flex items-center justify-between">
+                  <h2 className="flex items-center gap-1.5 text-sm font-bold text-zinc-100">
+                    <Crown className="h-4 w-4 text-amber-400" />
+                    Painel Mestre ({otherCharacters.length})
+                  </h2>
+                  {selectedCharacter && selectedCharacter.participant_id !== me.id && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCharId(null)}
+                      className="text-[11px] font-semibold text-amber-300 hover:underline"
+                    >
+                      Minha Ficha
+                    </button>
+                  )}
+                </div>
+
+                {!ownCharacter && renderCreateGmpcCard(true)}
+
+                {otherCharacters.length === 0 ? (
+                  <p className="text-xs text-zinc-400">
+                    Nenhum jogador entrou ainda. Código:{' '}
+                    <strong className="font-mono text-amber-300">{room.code}</strong>
+                  </p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {otherCharacters.map((ch) => renderCharacterCard(ch, { compact: true }))}
+                  </div>
+                )}
+              </section>
+
+              {renderRoomSettingsCard(true)}
+              {renderParticipantsCard(true)}
+            </aside>
+          </div>
+        )}
+
+        {effectiveMode === 'player' && (
+          <>
+            {view === 'main' && renderOwnSheet()}
+            {view === 'table' && (
+              <div className="grid gap-5 md:grid-cols-2">
+                {renderParticipantsCard(false)}
+                {renderAlliesCard()}
+                {isGm && <div className="md:col-span-2">{renderRoomSettingsCard(false)}</div>}
+              </div>
+            )}
+          </>
+        )}
+
+        {effectiveMode === 'gm' && (
+          <>
+            {view === 'main' &&
+              (selectedCharacter ? (
+                <CharacterSheet
+                  character={selectedCharacter}
+                  ownerNick={participantsById.get(selectedCharacter.participant_id)?.nick}
+                  ownerColor={participantsById.get(selectedCharacter.participant_id)?.color}
+                  role={me.role}
+                  isOwner={selectedCharacter.participant_id === me.id}
+                  settings={room.settings}
+                  rulesConfig={rulesConfig}
+                  creds={creds}
+                  onSaved={handleCharacterSaved}
+                  onBack={() => setSelectedCharId(null)}
+                />
+              ) : (
+                <div className="space-y-5">
+                  {ownCharacter
+                    ? renderCharacterCard(ownCharacter, { highlightSelf: true })
+                    : renderCreateGmpcCard(false)}
+
+                  <section className="space-y-4">
+                    <h2 className="text-sm font-bold text-zinc-100">
+                      Fichas dos Jogadores ({otherCharacters.length})
+                    </h2>
+
+                    {otherCharacters.length === 0 ? (
+                      <div className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-6 text-sm text-zinc-400">
+                        Nenhum jogador entrou ainda. Compartilhe o código{' '}
+                        <strong className="font-mono text-amber-300">{room.code}</strong> para que
+                        as fichas apareçam aqui automaticamente.
+                      </div>
+                    ) : (
+                      <div className="grid gap-4 md:grid-cols-2">
+                        {otherCharacters.map((ch) => renderCharacterCard(ch))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+              ))}
+
+            {view === 'table' && (
+              <div className="grid gap-5 md:grid-cols-2">
+                {renderParticipantsCard(false)}
+                {renderRoomSettingsCard(false)}
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      {isGm && effectiveMode === 'split' && splitRulesOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/75 p-4 backdrop-blur-sm"
+          onClick={() => setSplitRulesOpen(false)}
+        >
+          <div
+            className="my-6 w-full max-w-4xl space-y-4 rounded-2xl border border-zinc-700 bg-zinc-950 p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+              <h2 className="flex items-center gap-2 text-sm font-bold text-zinc-100">
+                <SlidersHorizontal className="h-4 w-4 text-amber-400" />
+                Regras & Presets da Sala
+              </h2>
+              <button
+                type="button"
+                onClick={() => setSplitRulesOpen(false)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:border-zinc-500 hover:text-white"
+                aria-label="Fechar painel de regras"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <RulesPresetsPanel
+              creds={creds}
+              room={room}
+              presets={rulePresets}
+              onRoomUpdated={handleRoomUpdated}
+              onRulesConfigUpdated={handleRulesConfigUpdated}
+              onPresetsRefresh={handleRefreshVoid}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
