@@ -12,8 +12,27 @@ import {
   Sparkles,
   Trash2,
 } from 'lucide-react';
-import type { Character, EntityType, RoomRulesConfig, Scene, SceneToken, ZoneKey } from '../../types';
+import type {
+  AllySummary,
+  Character,
+  CharacterVisibility,
+  EntityType,
+  ParticipantPublic,
+  RoomRulesConfig,
+  Scene,
+  SceneToken,
+  TokenVisibility,
+  ZoneKey,
+} from '../../types';
 import { api, type SessionCreds } from '../../lib/supabase';
+import {
+  InspectCardModal,
+  inspectFromAlly,
+  inspectFromCharacter,
+  inspectFromToken,
+  type InspectTarget,
+} from '../../components/InspectCardModal';
+import { VisibilityControls } from '../../components/VisibilityControls';
 
 interface SceneBoardProps {
   creds: SessionCreds;
@@ -21,8 +40,14 @@ interface SceneBoardProps {
   scene: Scene | null;
   tokens: SceneToken[];
   myCharacter: Character | null;
+  allCharacters?: Character[];
+  allySummaries?: AllySummary[];
+  participants?: ParticipantPublic[];
+  showAllyHealth?: boolean;
   rulesConfig?: RoomRulesConfig;
   onRefresh: () => Promise<void>;
+  onTokenUpdated?: (updated: SceneToken) => void;
+  onCharacterUpdated?: (updated: Character) => void;
   onOpenStudio?: () => void;
 }
 
@@ -82,13 +107,23 @@ export function SceneBoard({
   scene,
   tokens,
   myCharacter,
+  allCharacters,
+  allySummaries,
+  participants,
+  showAllyHealth = true,
   rulesConfig,
   onRefresh,
+  onTokenUpdated,
+  onCharacterUpdated,
   onOpenStudio,
 }: SceneBoardProps) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [viewMode, setViewMode] = useState<'canvas' | 'columns'>('canvas');
   const [selectedTokenId, setSelectedTokenId] = useState<string | null>(null);
+  const [inspectingTokenId, setInspectingTokenId] = useState<string | null>(null);
+  const [inspectAsPlayer, setInspectAsPlayer] = useState(false);
+  const [savingVisibility, setSavingVisibility] = useState(false);
+  const [visibilityError, setVisibilityError] = useState<string | null>(null);
   const [showRuler, setShowRuler] = useState(false);
   const [showStandRing, setShowStandRing] = useState(false);
   const [moveArmed, setMoveArmed] = useState(false);
@@ -96,9 +131,23 @@ export function SceneBoard({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const participantsById = useMemo(() => {
+    const map = new Map<string, ParticipantPublic>();
+    if (!participants) return map;
+    for (const p of participants) {
+      map.set(p.id, p);
+    }
+    return map;
+  }, [participants]);
+
   const selectedToken = useMemo(
     () => tokens.find((t) => t.id === selectedTokenId) ?? null,
     [tokens, selectedTokenId],
+  );
+
+  const inspectingToken = useMemo(
+    () => tokens.find((t) => t.id === inspectingTokenId) ?? null,
+    [tokens, inspectingTokenId],
   );
 
   const myToken = useMemo(
@@ -133,6 +182,50 @@ export function SceneBoard({
     return groups;
   }, [tokens, myToken, selectedToken, scene]);
 
+  const inspectingLinkedChar = useMemo<Character | null>(() => {
+    if (!inspectingToken || inspectingToken.entity_type !== 'character' || !inspectingToken.ref_id) {
+      return null;
+    }
+    if (myCharacter?.id === inspectingToken.ref_id) return myCharacter;
+    return allCharacters?.find((c) => c.id === inspectingToken.ref_id) ?? null;
+  }, [inspectingToken, myCharacter, allCharacters]);
+
+  const inspectTarget = useMemo<InspectTarget | null>(() => {
+    if (!inspectingToken) return null;
+
+    if (inspectingToken.entity_type === 'character' && inspectingToken.ref_id) {
+      if (inspectingLinkedChar) {
+        const owner = participantsById.get(inspectingLinkedChar.participant_id);
+        const asPreview =
+          !isGm && myCharacter?.id !== inspectingLinkedChar.id ? true : isGm ? inspectAsPlayer : false;
+        return inspectFromCharacter(
+          inspectingLinkedChar,
+          owner?.nick ?? inspectingToken.label,
+          owner?.color ?? inspectingToken.color ?? '#f59e0b',
+          { asPlayerPreview: asPreview, showAllyHealth },
+        );
+      }
+
+      const linkedAlly = allySummaries?.find((a) => a.character_id === inspectingToken.ref_id);
+      if (linkedAlly) {
+        return inspectFromAlly(linkedAlly);
+      }
+    }
+
+    return inspectFromToken(inspectingToken, {
+      asPlayerPreview: !isGm || inspectAsPlayer,
+    });
+  }, [
+    inspectingToken,
+    inspectingLinkedChar,
+    allySummaries,
+    participantsById,
+    isGm,
+    myCharacter,
+    inspectAsPlayer,
+    showAllyHealth,
+  ]);
+
   if (!scene) {
     return (
       <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-8 text-center">
@@ -153,13 +246,39 @@ export function SceneBoard({
 
   const activeScene = scene;
 
+  function findLinkedAlly(tok: SceneToken): AllySummary | null {
+    if (tok.entity_type !== 'character' || !tok.ref_id) return null;
+    return allySummaries?.find((a) => a.character_id === tok.ref_id) ?? null;
+  }
+
   function canMoveToken(tok: SceneToken): boolean {
     if (isGm) return true;
     return Boolean(myCharacter && tok.entity_type === 'character' && tok.ref_id === myCharacter.id);
   }
 
+  function canInspectToken(tok: SceneToken): boolean {
+    if (isGm) return true;
+    if (tok.entity_type === 'character') {
+      if (myCharacter && tok.ref_id === myCharacter.id) return true;
+      const ally = findLinkedAlly(tok);
+      if (ally) return ally.inspectable !== false && ally.visibility?.inspectable !== false;
+    }
+    return tok.visibility_config?.inspectable !== false;
+  }
+
   function getVisibleLabel(tok: SceneToken): string {
-    if (!isGm && tok.visibility_config?.show_name === false) {
+    if (isGm) return tok.label;
+    if (tok.entity_type === 'character') {
+      if (myCharacter && tok.ref_id === myCharacter.id) return tok.label;
+      const ally = findLinkedAlly(tok);
+      if (ally) {
+        if (ally.inspectable === false || ally.visibility?.show_char_name === false) {
+          return '???';
+        }
+        return ally.char_name || tok.label;
+      }
+    }
+    if (tok.visibility_config?.show_name === false) {
       return '???';
     }
     return tok.label;
@@ -167,8 +286,64 @@ export function SceneBoard({
 
   function canShowPortrait(tok: SceneToken): boolean {
     if (!tok.image_url) return false;
-    if (!isGm && tok.visibility_config?.show_portrait === false) return false;
-    return true;
+    if (isGm) return true;
+    if (tok.entity_type === 'character') {
+      if (myCharacter && tok.ref_id === myCharacter.id) return true;
+      const ally = findLinkedAlly(tok);
+      if (ally) {
+        return ally.inspectable !== false && ally.visibility?.show_portrait !== false;
+      }
+    }
+    return tok.visibility_config?.show_portrait !== false;
+  }
+
+  function openTokenInspect(tok: SceneToken) {
+    setVisibilityError(null);
+    setInspectAsPlayer(false);
+    setInspectingTokenId(tok.id);
+  }
+
+  async function handleSetTokenVisibility(tok: SceneToken, patch: Partial<TokenVisibility>) {
+    if (!isGm || savingVisibility) return;
+    setSavingVisibility(true);
+    setVisibilityError(null);
+    try {
+      const updated = await api.gmSetTokenVisibility(creds, tok.id, patch);
+      if (onTokenUpdated) {
+        onTokenUpdated(updated);
+      } else {
+        await onRefresh();
+      }
+    } catch (err) {
+      setVisibilityError(
+        err instanceof Error ? err.message : 'Erro ao atualizar visibilidade do token.',
+      );
+    } finally {
+      setSavingVisibility(false);
+    }
+  }
+
+  async function handleSetCharacterVisibility(
+    ch: Character,
+    patch: Partial<CharacterVisibility>,
+  ) {
+    if (!isGm || savingVisibility) return;
+    setSavingVisibility(true);
+    setVisibilityError(null);
+    try {
+      const updated = await api.gmSetCharacterVisibility(creds, ch.id, patch);
+      if (onCharacterUpdated) {
+        onCharacterUpdated(updated);
+      } else {
+        await onRefresh();
+      }
+    } catch (err) {
+      setVisibilityError(
+        err instanceof Error ? err.message : 'Erro ao atualizar visibilidade do personagem.',
+      );
+    } finally {
+      setSavingVisibility(false);
+    }
   }
 
   async function handleStageClick(e: MouseEvent<HTMLDivElement>) {
@@ -228,10 +403,14 @@ export function SceneBoard({
     setBusyId(tok.id);
     setError(null);
     try {
-      await api.gmUpdateToken(creds, tok.id, {
+      const updated = await api.gmUpdateToken(creds, tok.id, {
         reveal_layer: tok.reveal_layer >= 1 ? 0 : 1,
       });
-      await onRefresh();
+      if (onTokenUpdated) {
+        onTokenUpdated(updated);
+      } else {
+        await onRefresh();
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao alternar visibilidade.');
     } finally {
@@ -246,6 +425,7 @@ export function SceneBoard({
     try {
       await api.gmDeleteToken(creds, tok.id);
       if (selectedTokenId === tok.id) setSelectedTokenId(null);
+      if (inspectingTokenId === tok.id) setInspectingTokenId(null);
       await onRefresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao remover token.');
@@ -485,11 +665,27 @@ export function SceneBoard({
                   )}
                 </div>
 
-                {selectedToken.layer_1 && (
+                {selectedToken.layer_1 && (isGm || canInspectToken(selectedToken)) && (
                   <p className="text-xs text-zinc-300">{selectedToken.layer_1}</p>
                 )}
 
                 <div className="flex flex-wrap gap-2">
+                  {canInspectToken(selectedToken) ? (
+                    <button
+                      type="button"
+                      onClick={() => openTokenInspect(selectedToken)}
+                      className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs font-semibold text-zinc-100 transition hover:border-amber-400 hover:text-amber-300"
+                    >
+                      <Eye className="h-3.5 w-3.5" />
+                      {isGm ? 'Card / Visibilidade' : 'Checar'}
+                    </button>
+                  ) : (
+                    <span className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 text-xs text-zinc-500">
+                      <EyeOff className="h-3.5 w-3.5" />
+                      Card oculto
+                    </span>
+                  )}
+
                   {canMoveToken(selectedToken) && (
                     <button
                       type="button"
@@ -500,7 +696,7 @@ export function SceneBoard({
                           : 'bg-amber-400 text-zinc-950 hover:bg-amber-300'
                       }`}
                     >
-                      {moveArmed ? 'Cancelar Mover' : 'Mover Token'}
+                      {moveArmed ? 'Cancelar' : 'Mover'}
                     </button>
                   )}
 
@@ -532,7 +728,7 @@ export function SceneBoard({
               </section>
             ) : (
               <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4 text-xs text-zinc-400">
-                Toque em um token no mapa para selecionar, medir distância ou mover.
+                Toque em um token no mapa para selecionar, checar, medir distância ou mover.
               </section>
             )}
 
@@ -571,24 +767,107 @@ export function SceneBoard({
                 <p className="text-[11px] text-zinc-500">Vazio</p>
               ) : (
                 <ul className="space-y-1.5">
-                  {columns[zone].map((tok) => (
-                    <li
-                      key={tok.id}
-                      className="flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-xs text-zinc-100"
-                    >
-                      <span
-                        className="h-2.5 w-2.5 shrink-0 rounded-full"
-                        style={{ backgroundColor: tok.color || '#7c3aed' }}
-                      />
-                      <span className="truncate font-semibold">{getVisibleLabel(tok)}</span>
-                    </li>
-                  ))}
+                  {columns[zone].map((tok) => {
+                    const inspectable = canInspectToken(tok);
+                    return (
+                      <li
+                        key={tok.id}
+                        className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-zinc-950/70 px-2.5 py-2 text-xs text-zinc-100"
+                      >
+                        <div className="flex min-w-0 items-center gap-2">
+                          <span
+                            className="h-2.5 w-2.5 shrink-0 rounded-full"
+                            style={{ backgroundColor: tok.color || '#7c3aed' }}
+                          />
+                          <span className="truncate font-semibold">{getVisibleLabel(tok)}</span>
+                        </div>
+                        {inspectable && (
+                          <button
+                            type="button"
+                            onClick={() => openTokenInspect(tok)}
+                            className="shrink-0 rounded border border-zinc-700 bg-zinc-900 p-1 text-zinc-300 transition hover:border-amber-400 hover:text-amber-300"
+                            title="Checar"
+                          >
+                            <Eye className="h-3 w-3" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </section>
           ))}
         </div>
       )}
+
+      <InspectCardModal
+        target={inspectTarget}
+        onClose={() => {
+          setInspectingTokenId(null);
+          setInspectAsPlayer(false);
+          setVisibilityError(null);
+        }}
+        footerSlot={
+          isGm && inspectingToken ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-zinc-400">
+                  Visualização do card
+                </span>
+                <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setInspectAsPlayer(false)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                      !inspectAsPlayer
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    Visão Mestre
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectAsPlayer(true)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                      inspectAsPlayer
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    Prévia Jogador
+                  </button>
+                </div>
+              </div>
+
+              {visibilityError && (
+                <p className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
+                  {visibilityError}
+                </p>
+              )}
+
+              {inspectingLinkedChar ? (
+                <VisibilityControls
+                  mode="character"
+                  value={inspectingLinkedChar.visibility_config}
+                  saving={savingVisibility}
+                  onChange={(patch) =>
+                    void handleSetCharacterVisibility(inspectingLinkedChar, patch)
+                  }
+                />
+              ) : (
+                <VisibilityControls
+                  mode="token"
+                  value={inspectingToken.visibility_config}
+                  saving={savingVisibility}
+                  onChange={(patch) => void handleSetTokenVisibility(inspectingToken, patch)}
+                />
+              )}
+            </div>
+          ) : undefined
+        }
+      />
     </div>
   );
 }

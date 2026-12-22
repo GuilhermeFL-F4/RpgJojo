@@ -1,5 +1,14 @@
 import { useState, type FormEvent } from 'react';
-import { AlertCircle, Crown, KeyRound, Loader2, LogIn, Plus, Sparkles } from 'lucide-react';
+import {
+  AlertCircle,
+  Crown,
+  KeyRound,
+  Loader2,
+  LogIn,
+  Plus,
+  SlidersHorizontal,
+  Sparkles,
+} from 'lucide-react';
 import { isSupabaseConfigured } from '../../lib/supabase';
 import { useRoom } from '../../store/RoomContext';
 
@@ -14,6 +23,22 @@ const PLAYER_COLORS = [
   '#ec4899',
 ];
 
+const DEFAULT_PRESET_KEY = 'padrao_v1_1';
+const CUSTOM_PRESET_VALUE = '__custom__';
+
+// Adicione aqui outros valores de preset_key que existam no seed do seu Supabase
+const INITIAL_RULE_PRESETS: ReadonlyArray<{
+  key: string;
+  label: string;
+  description: string;
+}> = [
+  {
+    key: DEFAULT_PRESET_KEY,
+    label: 'Padrão v1.1',
+    description: 'Regras oficiais base do sistema.',
+  },
+];
+
 export function EntryScreen() {
   const { createRoom, joinRoom, isLoading, error, clearError } = useRoom();
 
@@ -23,6 +48,8 @@ export function EntryScreen() {
   const [nick, setNick] = useState('');
   const [pin, setPin] = useState('');
   const [color, setColor] = useState(PLAYER_COLORS[0]);
+  const [presetKey, setPresetKey] = useState(DEFAULT_PRESET_KEY);
+  const [customPresetKey, setCustomPresetKey] = useState('');
 
   function handleTabChange(next: EntryTab) {
     setTab(next);
@@ -34,11 +61,17 @@ export function EntryScreen() {
     if (!isSupabaseConfigured || isLoading) return;
 
     if (tab === 'create') {
+      const resolvedPresetKey =
+        presetKey === CUSTOM_PRESET_VALUE
+          ? customPresetKey.trim() || DEFAULT_PRESET_KEY
+          : presetKey;
+
       await createRoom({
         code: roomCode,
         name: roomName,
         gmNick: nick,
         gmPin: pin,
+        presetKey: resolvedPresetKey,
       });
       return;
     }
@@ -59,6 +92,8 @@ export function EntryScreen() {
       color,
     });
   }
+
+  const selectedPresetMeta = INITIAL_RULE_PRESETS.find((p) => p.key === presetKey);
 
   return (
     <main className="min-h-screen flex items-center justify-center bg-zinc-950 px-4 py-10 text-zinc-100">
@@ -152,20 +187,60 @@ export function EntryScreen() {
             </div>
 
             {tab === 'create' && (
-              <div className="space-y-1.5">
-                <label htmlFor="room-name" className="block text-xs font-medium text-zinc-300">
-                  Nome da Campanha
-                </label>
-                <input
-                  id="room-name"
-                  type="text"
-                  required
-                  placeholder="Ex: Noite na Lanchonete"
-                  value={roomName}
-                  onChange={(e) => setRoomName(e.target.value)}
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none"
-                />
-              </div>
+              <>
+                <div className="space-y-1.5">
+                  <label htmlFor="room-name" className="block text-xs font-medium text-zinc-300">
+                    Nome da Campanha
+                  </label>
+                  <input
+                    id="room-name"
+                    type="text"
+                    required
+                    placeholder="Ex: Noite na Lanchonete"
+                    value={roomName}
+                    onChange={(e) => setRoomName(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="rule-preset"
+                    className="flex items-center gap-1.5 text-xs font-medium text-zinc-300"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5 text-zinc-500" />
+                    Preset de Regras Inicial
+                  </label>
+                  <select
+                    id="rule-preset"
+                    value={presetKey}
+                    onChange={(e) => setPresetKey(e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2.5 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none"
+                  >
+                    {INITIAL_RULE_PRESETS.map((preset) => (
+                      <option key={preset.key} value={preset.key}>
+                        {preset.label} ({preset.key})
+                      </option>
+                    ))}
+                    <option value={CUSTOM_PRESET_VALUE}>Outra chave (preset do SQL)...</option>
+                  </select>
+                  {presetKey === CUSTOM_PRESET_VALUE ? (
+                    <input
+                      id="custom-preset-key"
+                      type="text"
+                      autoComplete="off"
+                      placeholder="Ex: chave_do_seed"
+                      value={customPresetKey}
+                      onChange={(e) => setCustomPresetKey(e.target.value)}
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3.5 py-2 text-xs font-mono text-zinc-100 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none"
+                    />
+                  ) : (
+                    selectedPresetMeta && (
+                      <p className="text-[11px] text-zinc-500">{selectedPresetMeta.description}</p>
+                    )
+                  )}
+                </div>
+              </>
             )}
 
             {tab !== 'gm' && (

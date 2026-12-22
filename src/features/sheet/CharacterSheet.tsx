@@ -1213,7 +1213,7 @@ export function CharacterSheet({
                       key={idx}
                       className={`h-3 flex-1 rounded-full transition ${
                         idx < kakugoDraft
-                          ? 'bg-gradient-to-r from-purple-500 to-amber-400 shadow shadow-purple-500/40'
+                          ? 'bg-linear-to-r from-purple-500 to-amber-400 shadow shadow-purple-500/40'
                           : 'bg-zinc-800'
                       }`}
                     />

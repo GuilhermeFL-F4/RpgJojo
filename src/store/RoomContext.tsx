@@ -19,6 +19,7 @@ export interface CreateRoomInput {
   name: string;
   gmNick: string;
   gmPin: string;
+  presetKey?: string;
 }
 
 export interface JoinRoomInput {
@@ -234,6 +235,7 @@ export function RoomProvider({ children }: { children: ReactNode }) {
         name: input.name.trim(),
         gmNick: input.gmNick.trim(),
         gmPin: input.gmPin.trim(),
+        presetKey: input.presetKey,
       });
       const snap = await api.getRoomSnapshot({
         room_code: auth.room_code,

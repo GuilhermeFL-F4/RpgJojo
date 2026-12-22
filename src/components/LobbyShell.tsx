@@ -28,11 +28,13 @@ import {
 import type {
   AllySummary,
   Character,
+  CharacterVisibility,
   HealthLabel,
   LockStatus,
   Room,
   RoomRulesConfig,
   RoomSettings,
+  SceneToken,
 } from '../types';
 import { resolveRulesConfig } from '../lib/rulesConfig';
 import { api, type CharacterPatch } from '../lib/supabase';
@@ -48,9 +50,19 @@ import { CharacterSheet } from '../features/sheet/CharacterSheet';
 import { SceneBoard } from '../features/map/SceneBoard';
 import { SceneStudio } from '../features/studio/SceneStudio';
 import { RulesPresetsPanel } from './RulesPresetsPanel';
+import {
+  InspectCardModal,
+  inspectFromAlly,
+  inspectFromCharacter,
+  type InspectTarget,
+} from './InspectCardModal';
+import { VisibilityControls } from './VisibilityControls';
 
 type ShellView = 'main' | 'board' | 'studio' | 'rules' | 'table';
 type GmInterfaceMode = 'gm' | 'player' | 'split';
+type InspectRef =
+  | { kind: 'ally'; participantId: string }
+  | { kind: 'character'; characterId: string };
 
 const GM_MODE_STORAGE_KEY = 'stand_vtt_gm_interface_mode';
 
@@ -161,6 +173,11 @@ export function LobbyShell() {
   const [splitRulesOpen, setSplitRulesOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
+  const [inspectRef, setInspectRef] = useState<InspectRef | null>(null);
+  const [inspectAsPlayer, setInspectAsPlayer] = useState(false);
+  const [savingVisibilityId, setSavingVisibilityId] = useState<string | null>(null);
+  const [visibilityError, setVisibilityError] = useState<string | null>(null);
+
   useEffect(() => {
     if (!copied) return;
     const timer = window.setTimeout(() => setCopied(false), 1800);
@@ -199,6 +216,8 @@ export function LobbyShell() {
         character_id: c.id,
         nick: owner?.nick ?? 'Jogador',
         color: owner?.color ?? '#7c3aed',
+        inspectable: c.visibility_config?.inspectable ?? true,
+        visibility: c.visibility_config,
         char_name: c.core_data.char_name,
         stand_name: c.core_data.stand_name,
         portrait_url:
@@ -214,6 +233,53 @@ export function LobbyShell() {
     () => resolveRulesConfig(snapshot?.room.rules_config),
     [snapshot?.room.rules_config],
   );
+
+  const inspectedCharacter = useMemo<Character | null>(() => {
+    if (!snapshot || inspectRef?.kind !== 'character') return null;
+    return snapshot.all_characters.find((c) => c.id === inspectRef.characterId) ?? null;
+  }, [snapshot, inspectRef]);
+
+  const inspectTarget = useMemo<InspectTarget | null>(() => {
+    if (!snapshot || !inspectRef) return null;
+
+    if (inspectRef.kind === 'ally') {
+      const fromSummary = snapshot.ally_summaries.find(
+        (a) => a.participant_id === inspectRef.participantId,
+      );
+      if (fromSummary) return inspectFromAlly(fromSummary);
+
+      if (snapshot.me.role === 'gm') {
+        const fallbackChar = snapshot.all_characters.find(
+          (c) => c.participant_id === inspectRef.participantId,
+        );
+        if (fallbackChar) {
+          const owner = participantsById.get(fallbackChar.participant_id);
+          return inspectFromCharacter(
+            fallbackChar,
+            owner?.nick ?? 'Jogador',
+            owner?.color ?? '#7c3aed',
+            {
+              asPlayerPreview: true,
+              showAllyHealth: snapshot.room.settings.show_ally_health,
+            },
+          );
+        }
+      }
+      return null;
+    }
+
+    if (!inspectedCharacter) return null;
+    const owner = participantsById.get(inspectedCharacter.participant_id);
+    return inspectFromCharacter(
+      inspectedCharacter,
+      owner?.nick ?? 'Jogador',
+      owner?.color ?? '#7c3aed',
+      {
+        asPlayerPreview: inspectAsPlayer,
+        showAllyHealth: snapshot.room.settings.show_ally_health,
+      },
+    );
+  }, [snapshot, inspectRef, inspectedCharacter, inspectAsPlayer, participantsById]);
 
   if (!snapshot || !session) return null;
 
@@ -235,6 +301,9 @@ export function LobbyShell() {
     saveGmInterfaceMode(next);
     setActionError(null);
     setSplitRulesOpen(false);
+    setInspectRef(null);
+    setInspectAsPlayer(false);
+    setVisibilityError(null);
     if (next === 'player') {
       setSelectedCharId(null);
     }
@@ -269,6 +338,14 @@ export function LobbyShell() {
     });
   }
 
+  function handleTokenUpdated(updated: SceneToken) {
+    if (!snapshot) return;
+    setSnapshot({
+      ...snapshot,
+      tokens: snapshot.tokens.map((t) => (t.id === updated.id ? updated : t)),
+    });
+  }
+
   async function handleRefreshVoid() {
     await refreshSnapshot(false);
   }
@@ -290,6 +367,25 @@ export function LobbyShell() {
       my_character: nextMy,
       all_characters: nextAll,
     });
+  }
+
+  async function handleSetCharacterVisibility(
+    ch: Character,
+    patch: Partial<CharacterVisibility>,
+  ) {
+    if (!isGm || savingVisibilityId) return;
+    setSavingVisibilityId(ch.id);
+    setVisibilityError(null);
+    try {
+      const updated = await api.gmSetCharacterVisibility(creds, ch.id, patch);
+      handleCharacterSaved(updated);
+    } catch (err) {
+      setVisibilityError(
+        err instanceof Error ? err.message : 'Erro ao atualizar visibilidade da ficha.',
+      );
+    } finally {
+      setSavingVisibilityId(null);
+    }
   }
 
   async function handleCreateGmCharacter(openAsPlayer = false) {
@@ -378,6 +474,12 @@ export function LobbyShell() {
     } finally {
       setQuickLockId(null);
     }
+  }
+
+  function openCharacterDossier(ch: Character) {
+    setVisibilityError(null);
+    setInspectAsPlayer(false);
+    setInspectRef({ kind: 'character', characterId: ch.id });
   }
 
   function renderCreateGmpcCard(compact = false) {
@@ -563,45 +665,68 @@ export function LobbyShell() {
           <p className="text-xs text-zinc-400">Nenhum outro jogador na sala ainda.</p>
         ) : (
           <ul className="space-y-2.5">
-            {visibleAllies.map((ally) => (
-              <li
-                key={ally.participant_id}
-                className="flex items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
-              >
-                <div className="flex items-center gap-3">
-                  {ally.portrait_url ? (
-                    <img
-                      src={ally.portrait_url}
-                      alt={ally.char_name || ally.nick}
-                      className="h-10 w-10 rounded-full object-cover"
-                    />
-                  ) : (
-                    <span
-                      className="flex h-10 w-10 items-center justify-center rounded-full text-xs font-black text-zinc-950"
-                      style={{ backgroundColor: ally.color }}
-                    >
-                      {(ally.char_name || ally.nick).slice(0, 2).toUpperCase()}
-                    </span>
-                  )}
-                  <div>
-                    <p className="text-sm font-semibold text-zinc-100">
-                      {ally.char_name || ally.nick}
-                    </p>
-                    <p className="text-xs text-zinc-400">
-                      {ally.stand_name || 'Stand oculto'} • {ally.nick}
-                    </p>
+            {visibleAllies.map((ally) => {
+              const canInspect = ally.inspectable !== false;
+              return (
+                <li
+                  key={ally.participant_id}
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+                >
+                  <div className="flex items-center gap-3">
+                    {ally.portrait_url ? (
+                      <img
+                        src={ally.portrait_url}
+                        alt={ally.char_name || ally.nick}
+                        className="h-10 w-10 rounded-full object-cover"
+                      />
+                    ) : (
+                      <span
+                        className="flex h-10 w-10 items-center justify-center rounded-full text-xs font-black text-zinc-950"
+                        style={{ backgroundColor: ally.color }}
+                      >
+                        {(ally.char_name || ally.nick).slice(0, 2).toUpperCase()}
+                      </span>
+                    )}
+                    <div>
+                      <p className="text-sm font-semibold text-zinc-100">
+                        {ally.char_name || ally.nick}
+                      </p>
+                      <p className="text-xs text-zinc-400">
+                        {ally.stand_name || 'Stand oculto'} • {ally.nick}
+                      </p>
+                    </div>
                   </div>
-                </div>
 
-                {room.settings.show_ally_health && ally.health_state && (
-                  <span
-                    className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${HEALTH_BADGE_CLASS[ally.health_state]}`}
-                  >
-                    {getHealthLabelPt(ally.health_state)}
-                  </span>
-                )}
-              </li>
-            ))}
+                  <div className="flex items-center gap-2">
+                    {room.settings.show_ally_health && ally.health_state && (
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${HEALTH_BADGE_CLASS[ally.health_state]}`}
+                      >
+                        {getHealthLabelPt(ally.health_state)}
+                      </span>
+                    )}
+
+                    {canInspect ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVisibilityError(null);
+                          setInspectRef({ kind: 'ally', participantId: ally.participant_id });
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-semibold text-zinc-200 transition hover:border-amber-400 hover:text-amber-300"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        Checar
+                      </button>
+                    ) : (
+                      <span className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-500">
+                        Oculto
+                      </span>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>
@@ -679,16 +804,15 @@ export function LobbyShell() {
             {opts?.highlightSelf && effectiveMode === 'split' ? 'Focar Minha Ficha' : 'Abrir Ficha'}
           </button>
 
-          {opts?.highlightSelf && !opts.compact && (
-            <button
-              type="button"
-              onClick={() => changeGmMode('player')}
-              className="inline-flex items-center gap-1 rounded-xl border border-amber-500/40 bg-zinc-950 px-3 py-2 text-xs font-semibold text-amber-300 transition hover:bg-amber-500/15"
-            >
-              <Eye className="h-3.5 w-3.5" />
-              Visão Jogador
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => openCharacterDossier(ch)}
+            className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-amber-400 hover:text-amber-300"
+            title="Checar dossiê e visibilidade"
+          >
+            <Eye className="h-3.5 w-3.5" />
+            Dossiê
+          </button>
 
           <button
             type="button"
@@ -952,23 +1076,41 @@ export function LobbyShell() {
             scene={snapshot.active_scene}
             tokens={snapshot.tokens}
             myCharacter={ownCharacter}
+            allCharacters={isGm ? all_characters : undefined}
+            allySummaries={snapshot.ally_summaries}
+            participants={participants}
+            showAllyHealth={room.settings.show_ally_health}
             rulesConfig={rulesConfig}
             onRefresh={handleRefreshVoid}
+            onTokenUpdated={handleTokenUpdated}
+            onCharacterUpdated={handleCharacterSaved}
             onOpenStudio={isGm ? () => setView('studio') : undefined}
           />
         )}
 
         {effectiveMode !== 'split' && view === 'studio' && isGm && (
-          <SceneStudio
-            creds={creds}
-            roomId={room.id}
-            scenes={snapshot.all_scenes}
-            activeSceneId={room.active_scene_id}
-            onRefresh={handleRefreshVoid}
-            onOpenBoard={() => setView('board')}
-          />
-        )}
+           <SceneStudio
+             creds={creds}
+             roomId={room.id}
+             scenes={snapshot.all_scenes}
+             activeSceneId={room.active_scene_id}
+             room={room}
+             templates={snapshot.entity_templates}
+             tokens={snapshot.tokens}
+             characters={all_characters}
+             customClocks={snapshot.custom_clocks}
+             conditions={snapshot.conditions}
+             rulePresets={rulePresets}
+             rulesConfig={rulesConfig}
+             onRefresh={handleRefreshVoid}
+             onOpenBoard={() => setView('board')}
+             onRoomUpdated={handleRoomUpdated}
+             onRulesConfigUpdated={handleRulesConfigUpdated}
+             onTokenUpdated={handleTokenUpdated}
+           />
+         )}
 
+         
         {effectiveMode !== 'split' && view === 'rules' && isGm && (
           <RulesPresetsPanel
             creds={creds}
@@ -1138,6 +1280,63 @@ export function LobbyShell() {
           </div>
         </div>
       )}
+
+      <InspectCardModal
+        target={inspectTarget}
+        onClose={() => {
+          setInspectRef(null);
+          setInspectAsPlayer(false);
+          setVisibilityError(null);
+        }}
+        footerSlot={
+          isGm && inspectedCharacter && inspectRef?.kind === 'character' ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-semibold text-zinc-400">
+                  Visualização do card
+                </span>
+                <div className="inline-flex rounded-lg border border-zinc-700 bg-zinc-900 p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setInspectAsPlayer(false)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                      !inspectAsPlayer
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    Visão Mestre
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setInspectAsPlayer(true)}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition ${
+                      inspectAsPlayer
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    Prévia Jogador
+                  </button>
+                </div>
+              </div>
+
+              {visibilityError && (
+                <p className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
+                  {visibilityError}
+                </p>
+              )}
+
+              <VisibilityControls
+                mode="character"
+                value={inspectedCharacter.visibility_config}
+                saving={savingVisibilityId === inspectedCharacter.id}
+                onChange={(patch) => void handleSetCharacterVisibility(inspectedCharacter, patch)}
+              />
+            </div>
+          ) : undefined
+        }
+      />
     </div>
   );
 }
