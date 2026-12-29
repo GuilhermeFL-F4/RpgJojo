@@ -2,7 +2,6 @@ import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Backpack,
-  Check,
   Crown,
   Dices,
   Eye,
@@ -24,6 +23,7 @@ import {
 } from 'lucide-react';
 import type {
   Character,
+  ComboState,
   ParticipantPublic,
   Prompt,
   RoomMode,
@@ -37,11 +37,13 @@ import type {
 import { api, type SessionCreds } from '../../lib/supabase';
 import { rankToDice } from '../../lib/rules/dice';
 import { getHealthLabel, getHealthLabelPt } from '../../lib/rules/wounds';
+import { GmRollRequestCard } from './GmRollRequestCard';
 
 interface GmPlayersDrawerProps {
   creds: SessionCreds;
   roomMode: RoomMode;
   rulesConfig: RoomRulesConfig;
+  comboState: ComboState;
   allCharacters: Character[];
   participants: ParticipantPublic[];
   tokens: SceneToken[];
@@ -61,6 +63,7 @@ export function GmPlayersDrawer({
   creds,
   roomMode,
   rulesConfig,
+  comboState,
   allCharacters,
   participants,
   tokens,
@@ -336,17 +339,6 @@ export function GmPlayersDrawer({
     );
   }
 
-  async function handleResolveInteraction(promptId: string, status: 'resolved' | 'dismissed') {
-    await runBusy(
-      `int_${promptId}`,
-      async () => {
-        await api.gmResolvePrompt(creds, promptId, status);
-        await onRefresh();
-      },
-      'Erro ao resolver pedido de interação.',
-    );
-  }
-
   function openSecretResolution(pr: Prompt) {
     const pl = pr.payload as Record<string, unknown>;
     setSecretPromptOpenId(pr.id);
@@ -489,64 +481,21 @@ export function GmPlayersDrawer({
               const pl = pr.payload as Record<string, unknown>;
               const actorNick = String(pl.actor_nick ?? 'Jogador');
 
-              // 1) Pedido público de interação com token
+              // 1) Pedido público de interação / Requisição de rolagem de combate
               if (pr.kind === 'interaction_request') {
-                const linkedChar = allCharacters.find(
-                  (c) => c.participant_id === pr.from_participant_id,
-                );
+                const linkedChar =
+                  allCharacters.find((c) => c.participant_id === pr.from_participant_id) ?? null;
                 return (
-                  <article
+                  <GmRollRequestCard
                     key={pr.id}
-                    className="space-y-2 rounded-xl border border-zinc-700 bg-zinc-950/80 p-3 text-xs"
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[9px] font-bold uppercase text-amber-300">
-                          Interação Pública
-                        </span>
-                        <p className="mt-1 font-bold text-zinc-100">
-                          {actorNick} → {String(pl.token_label ?? 'Elemento')}
-                        </p>
-                        <p className="mt-0.5 text-zinc-300">{String(pl.message ?? '')}</p>
-                      </div>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      <button
-                        type="button"
-                        disabled={busyKey !== null}
-                        onClick={() => void handleResolveInteraction(pr.id, 'resolved')}
-                        className="inline-flex items-center gap-1 rounded-lg bg-emerald-500/20 px-2.5 py-1 text-[11px] font-bold text-emerald-200 hover:bg-emerald-500/30"
-                      >
-                        <Check className="h-3 w-3" />
-                        Acontece Direto
-                      </button>
-                      {linkedChar && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setActiveSubTab('players');
-                            openPlayerDrawer(
-                              linkedChar.id,
-                              'test',
-                              `${String(pl.token_label ?? '')}: ${String(pl.message ?? '')}`,
-                            );
-                          }}
-                          className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-bold text-amber-200 hover:bg-amber-500/20"
-                        >
-                          <Dices className="h-3 w-3" />
-                          Pedir Teste
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={busyKey !== null}
-                        onClick={() => void handleResolveInteraction(pr.id, 'dismissed')}
-                        className="ml-auto rounded-lg border border-zinc-700 px-2.5 py-1 text-[11px] text-zinc-400 hover:text-red-300"
-                      >
-                        Dispensar
-                      </button>
-                    </div>
-                  </article>
+                    creds={creds}
+                    prompt={pr}
+                    linkedChar={linkedChar}
+                    rulesConfig={rulesConfig}
+                    comboState={comboState}
+                    onRefresh={onRefresh}
+                    onError={onError}
+                  />
                 );
               }
 

@@ -290,14 +290,20 @@ export function calculateBlockReduction(params: {
           : 'Esquiva limpa: evita totalmente o ataque.';
     }
   } else {
-    // contra_atacar
+    // contra_atacar (Livro v1.1 p. 6: 4–5 = acerta mas toma golpe reduzido em 1 degrau, mín. 1 Leve)
     if (rollTier === 'fail') {
       stepsReduced = 0;
       summaryPt = `Contra-ataque falhou: sofre ${getSeverityLabelPt(incomingSeverity)}.`;
     } else if (rollTier === 'partial') {
-      stepsReduced = 0;
+      const currentIdx = SEVERITY_ORDER.indexOf(incomingSeverity);
+      // Mínimo 1 Leve (índice 1): reduz 1 degrau se incoming >= moderate
+      stepsReduced = currentIdx >= 2 ? 1 : 0;
+      const result = stepWoundSeverity(incomingSeverity, -stepsReduced);
       counterWindow = true;
-      summaryPt = `Troca franca: sofre ${getSeverityLabelPt(incomingSeverity)}, mas acerta o contra-golpe!`;
+      summaryPt =
+        stepsReduced > 0
+          ? `Troca franca (-1 degrau, mín. Leve): sofre ${getSeverityLabelPt(result)} e acerta o contra-golpe!`
+          : `Troca franca (mín. Leve): sofre ${getSeverityLabelPt(result)} e acerta o contra-golpe!`;
     } else {
       stepsReduced = 3;
       counterWindow = true;

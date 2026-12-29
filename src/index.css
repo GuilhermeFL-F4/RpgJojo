@@ -1,1 +1,62 @@
 @import "tailwindcss";
+
+@keyframes dice-tumble {
+  0% {
+    transform: translateY(0) rotate(0deg) scale(1);
+  }
+  20% {
+    transform: translateY(-10px) rotate(-16deg) scale(1.06);
+  }
+  45% {
+    transform: translateY(3px) rotate(14deg) scale(0.95);
+  }
+  70% {
+    transform: translateY(-7px) rotate(-11deg) scale(1.04);
+  }
+  100% {
+    transform: translateY(0) rotate(0deg) scale(1);
+  }
+}
+
+@keyframes dice-land {
+  0% {
+    transform: scale(1.22) rotate(-6deg);
+  }
+  55% {
+    transform: scale(0.94) rotate(2deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+@keyframes dice-card-in {
+  0% {
+    opacity: 0;
+    transform: translateY(12px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-dice-tumble {
+  animation: dice-tumble 0.34s ease-in-out infinite;
+}
+
+.animate-dice-land {
+  animation: dice-land 0.38s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-dice-card-in {
+  animation: dice-card-in 0.22s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-dice-tumble,
+  .animate-dice-land,
+  .animate-dice-card-in {
+    animation: none;
+  }
+}

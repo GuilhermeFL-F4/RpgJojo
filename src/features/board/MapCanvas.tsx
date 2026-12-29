@@ -5,6 +5,7 @@ import {
   Crosshair,
   Eraser,
   EyeOff,
+  Globe,
   Loader2,
   Lock,
   Map as MapIcon,
@@ -37,10 +38,12 @@ import { api, type SessionCreds } from '../../lib/supabase';
 import { GENERIC_SPAWNERS } from '../../lib/spawners';
 import {
   ZONE_META,
+  clampPointToMaxMeters,
   distanceMetersBetweenTokens,
   distanceToZone,
   estimateZonesMovedByDistance,
   formatMetersPt,
+  getInitialProjectedStandPos,
   getStandRangeRadiusPct,
 } from '../../lib/rules/zones';
 import { getHealthLabel } from '../../lib/rules/wounds';
@@ -49,6 +52,7 @@ import type {
   CameraFocusEvent,
   EphemeralStroke,
   StrokePoint,
+  StrokeVisibility,
 } from './useBoardBroadcast';
 import { ZoneColumnsView } from './ZoneColumnsView';
 
@@ -76,7 +80,10 @@ interface MapCanvasProps {
   strokes: EphemeralStroke[];
   cameraFocus: CameraFocusEvent | null;
   getVisibleLabel: (tok: SceneToken) => string;
+  getVisibleStandLabel: (tok: SceneToken) => string;
+  getStandArtUrl: (tok: SceneToken) => string | null;
   canShowPortrait: (tok: SceneToken) => boolean;
+  canShowStandArt: (tok: SceneToken) => boolean;
   canInspectToken: (tok: SceneToken) => boolean;
   canMoveSelected: boolean;
   onSelectId: (id: string | null) => void;
@@ -84,9 +91,15 @@ interface MapCanvasProps {
   onSetStandMoveArmed: (armed: boolean) => void;
   onInspectToken: (tok: SceneToken) => void;
   onSendPing: (sceneId: string, xPct: number, yPct: number) => void;
-  onSendStroke: (sceneId: string, points: StrokePoint[]) => void;
-  onClearStrokes: () => void;
-  onSendCameraFocus: (sceneId: string, xPct: number, yPct: number, zoom?: number, label?: string) => void;
+  onSendStroke: (sceneId: string, points: StrokePoint[], visibility: StrokeVisibility) => void;
+  onClearStrokes: (scope?: 'public' | 'secret' | 'all') => void;
+  onSendCameraFocus: (
+    sceneId: string,
+    xPct: number,
+    yPct: number,
+    zoom?: number,
+    label?: string,
+  ) => void;
   onClearCameraFocus: () => void;
   onOpenStudio?: () => void;
   onRefresh: () => Promise<void>;
@@ -134,7 +147,10 @@ export function MapCanvas({
   strokes,
   cameraFocus,
   getVisibleLabel,
+  getVisibleStandLabel,
+  getStandArtUrl,
   canShowPortrait,
+  canShowStandArt,
   canInspectToken,
   canMoveSelected,
   onSelectId,
@@ -153,6 +169,7 @@ export function MapCanvas({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [viewMode, setViewMode] = useState<'canvas' | 'columns'>('canvas');
   const [tool, setTool] = useState<CanvasTool>('select');
+  const [strokeVisibility, setStrokeVisibility] = useState<StrokeVisibility>('public');
   const [showStandRing, setShowStandRing] = useState(false);
   const [rulerTarget, setRulerTarget] = useState<{ x_pct: number; y_pct: number } | null>(null);
   const [draftPoints, setDraftPoints] = useState<StrokePoint[] | null>(null);
@@ -179,10 +196,17 @@ export function MapCanvas({
     [tokens, myCharacter],
   );
 
-  const selectedToken = useMemo(
-    () => (selectedId ? (tokens.find((t) => t.id === selectedId) ?? null) : null),
-    [tokens, selectedId],
-  );
+  // Se selectedId for "stand:<tokenId>", resolve o token do Usuário dono
+  const selectedStandOwnerId =
+    selectedId && selectedId.startsWith('stand:') ? selectedId.slice('stand:'.length) : null;
+
+  const selectedToken = useMemo(() => {
+    if (!selectedId) return null;
+    if (selectedStandOwnerId) {
+      return tokens.find((t) => t.id === selectedStandOwnerId) ?? null;
+    }
+    return tokens.find((t) => t.id === selectedId) ?? null;
+  }, [tokens, selectedId, selectedStandOwnerId]);
 
   const selectedMarker = useMemo(
     () => (selectedId ? (extraMarkersV2.find((m) => m.id === selectedId) ?? null) : null),
@@ -218,24 +242,28 @@ export function MapCanvas({
     [strokes, scene.id],
   );
 
+  const publicStrokesCount = sceneStrokes.filter((s) => s.visibility === 'public').length;
+  const secretStrokesCount = sceneStrokes.filter((s) => s.visibility === 'secret').length;
+
   const activeCameraFocus = cameraFocus && cameraFocus.scene_id === scene.id ? cameraFocus : null;
 
   // Âncora da Régua e do Anel de Alcance (sempre no Usuário!)
   const anchorToken = selectedToken ?? myToken ?? pointTokens[0] ?? null;
 
+  // Mostra anel de alcance automaticamente quando standMoveArmed estiver ativo!
   const standRingInfo = useMemo(() => {
-    if (!showStandRing || !anchorToken) return null;
+    const ringTarget = standMoveArmed ? myToken : showStandRing ? anchorToken : null;
+    if (!ringTarget) return null;
     const linked =
-      anchorToken.entity_type === 'character' && anchorToken.ref_id
-        ? charactersById.get(anchorToken.ref_id) ?? null
+      ringTarget.entity_type === 'character' && ringTarget.ref_id
+        ? charactersById.get(ringTarget.ref_id) ?? null
         : null;
     const zone = ((linked?.core_data.max_zone ?? myCharacter?.core_data.max_zone ?? 'colado') ||
       'colado') as ZoneKey;
     const ring = getStandRangeRadiusPct(zone, widthMeters, aspectRatio);
-    return { anchor: anchorToken, zone, ring };
-  }, [showStandRing, anchorToken, charactersById, myCharacter, widthMeters, aspectRatio]);
+    return { anchor: ringTarget, zone, ring };
+  }, [showStandRing, standMoveArmed, myToken, anchorToken, charactersById, myCharacter, widthMeters, aspectRatio]);
 
-  // Orçamento de deslocamento do Modo A (Mistério)
   const mysteryBudget = Number(roomV2?.mystery_move_budget_meters ?? 15);
   const mysteryUsed = Number(mysteryUsedMeters || 0);
 
@@ -244,10 +272,13 @@ export function MapCanvas({
   function selectTool(next: CanvasTool) {
     setTool(next);
     if (next === 'move') {
-      if (canMoveSelected && (selectedToken || selectedMarker)) {
+      if (selectedStandOwnerId && myToken && selectedStandOwnerId === myToken.id) {
+        onSetMoveArmed(false);
+        onSetStandMoveArmed(true);
+      } else if (canMoveSelected && (selectedToken || selectedMarker)) {
         onSetMoveArmed(true);
+        onSetStandMoveArmed(false);
       }
-      onSetStandMoveArmed(false);
     } else {
       onSetMoveArmed(false);
       onSetStandMoveArmed(false);
@@ -277,7 +308,24 @@ export function MapCanvas({
       return;
     }
 
-    if (standMoveArmed && myToken) {
+    // Mover Stand projetado respeitando a distância máxima definida na ficha (max_zone)
+    if (standMoveArmed && myToken && myCharacter) {
+      const maxZone = (myCharacter.core_data.max_zone || 'colado') as ZoneKey;
+      const maxMeters = ZONE_META[maxZone].maxMeters;
+      const dist = distanceMetersBetweenTokens(
+        myToken,
+        { x_pct: xPct, y_pct: yPct },
+        widthMeters,
+        aspectRatio,
+      );
+
+      if (Number.isFinite(maxMeters) && dist > maxMeters + 0.05) {
+        onError(
+          `Fora do alcance do Stand (${ZONE_META[maxZone].label} — máx. ${maxMeters}m). Você clicou a ${formatMetersPt(dist)} do Usuário.`,
+        );
+        return;
+      }
+
       setBusyKey('move_stand');
       try {
         await api.playerMoveOwnStand(creds, {
@@ -287,6 +335,7 @@ export function MapCanvas({
           standYPct: yPct,
         });
         onSetStandMoveArmed(false);
+        if (tool === 'move') setTool('select');
         await onRefresh();
       } catch (err) {
         onError(err instanceof Error ? err.message : 'Não foi possível mover o Stand projetado.');
@@ -297,6 +346,7 @@ export function MapCanvas({
     }
 
     if (moveArmed && canMoveSelected && (selectedToken || selectedMarker)) {
+      const isMovingMarker = Boolean(selectedMarker && !selectedToken);
       const origin = selectedToken
         ? { x_pct: selectedToken.x_pct, y_pct: selectedToken.y_pct }
         : { x_pct: selectedMarker!.x_pct, y_pct: selectedMarker!.y_pct };
@@ -307,7 +357,7 @@ export function MapCanvas({
         widthMeters,
         aspectRatio,
       );
-      const zonesMoved = isGm ? 0 : estimateZonesMovedByDistance(distMeters);
+      const zonesMoved = isGm || isMovingMarker ? 0 : estimateZonesMovedByDistance(distMeters);
 
       setBusyKey(`move_${targetId}`);
       try {
@@ -317,11 +367,40 @@ export function MapCanvas({
           yPct,
           zonesMoved,
         });
+
+        // Se o próprio Usuário se moveu enquanto o Stand está projetado, garante que o Stand continue dentro do limite!
+        if (
+          myToken &&
+          myCharacter &&
+          targetId === myToken.id
+        ) {
+          const myV2 = tokenV2Map.get(myToken.id);
+          if (myV2?.stand_projected && myV2.stand_x_pct != null && myV2.stand_y_pct != null) {
+            const maxZone = (myCharacter.core_data.max_zone || 'colado') as ZoneKey;
+            const maxMeters = ZONE_META[maxZone].maxMeters;
+            const clamped = clampPointToMaxMeters(
+              { x_pct: xPct, y_pct: yPct },
+              { x_pct: myV2.stand_x_pct, y_pct: myV2.stand_y_pct },
+              maxMeters,
+              widthMeters,
+              aspectRatio,
+            );
+            if (clamped.clamped) {
+              await api.playerMoveOwnStand(creds, {
+                summoned: true,
+                projected: true,
+                standXPct: clamped.x_pct,
+                standYPct: clamped.y_pct,
+              });
+            }
+          }
+        }
+
         onSetMoveArmed(false);
         if (tool === 'move') setTool('select');
         await onRefresh();
       } catch (err) {
-        onError(err instanceof Error ? err.message : 'Não foi possível mover o token.');
+        onError(err instanceof Error ? err.message : 'Não foi possível mover o elemento.');
       } finally {
         setBusyKey(null);
       }
@@ -346,7 +425,7 @@ export function MapCanvas({
   function handlePointerUp() {
     if (effectiveTool !== 'draw' || !draftPoints) return;
     if (draftPoints.length >= 2) {
-      onSendStroke(scene.id, draftPoints);
+      onSendStroke(scene.id, draftPoints, strokeVisibility);
     }
     setDraftPoints(null);
   }
@@ -451,6 +530,9 @@ export function MapCanvas({
         : effectiveTool === 'draw'
           ? 'cursor-crosshair touch-none'
           : 'cursor-default';
+
+  const myStandMaxZone = ((myCharacter?.core_data.max_zone || 'colado') as ZoneKey);
+  const myStandMaxLabel = ZONE_META[myStandMaxZone];
 
   return (
     <div className="space-y-3">
@@ -566,11 +648,41 @@ export function MapCanvas({
               );
             })}
 
+            {/* Seletor Público / Secreto do Rascunho */}
+            {effectiveTool === 'draw' && (
+              <div className="inline-flex items-center rounded-lg border border-zinc-700 bg-zinc-950 p-0.5 text-[10px]">
+                <button
+                  type="button"
+                  onClick={() => setStrokeVisibility('public')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-bold transition ${
+                    strokeVisibility === 'public'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  <Globe className="h-2.5 w-2.5" />
+                  Todos veem
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStrokeVisibility('secret')}
+                  className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-bold transition ${
+                    strokeVisibility === 'secret'
+                      ? 'bg-sky-400 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-100'
+                  }`}
+                >
+                  <EyeOff className="h-2.5 w-2.5" />
+                  {isGm ? 'Só Mestre' : 'Secreto (Eu + GM)'}
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => setShowStandRing((v) => !v)}
               className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
-                showStandRing
+                showStandRing || standMoveArmed
                   ? 'border-purple-400 bg-purple-500/20 text-purple-200'
                   : 'border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-zinc-500'
               }`}
@@ -596,15 +708,27 @@ export function MapCanvas({
               </button>
             )}
 
-            {sceneStrokes.length > 0 && (
+            {publicStrokesCount > 0 && (
               <button
                 type="button"
-                onClick={onClearStrokes}
+                onClick={() => onClearStrokes('public')}
                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] font-semibold text-zinc-300 hover:border-red-400 hover:text-red-300"
-                title="Limpar rascunhos efêmeros na mesa"
+                title="Limpar rascunhos públicos"
               >
                 <Eraser className="h-3 w-3" />
-                Limpar ({sceneStrokes.length})
+                Limpar Públicos ({publicStrokesCount})
+              </button>
+            )}
+
+            {secretStrokesCount > 0 && (
+              <button
+                type="button"
+                onClick={() => onClearStrokes('secret')}
+                className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2 py-1 text-[11px] font-semibold text-sky-200 hover:border-red-400 hover:text-red-300"
+                title="Limpar rascunhos secretos"
+              >
+                <Eraser className="h-3 w-3" />
+                Limpar Secretos ({secretStrokesCount})
               </button>
             )}
 
@@ -616,7 +740,13 @@ export function MapCanvas({
       {/* Banners contextuais do Canvas */}
       {viewMode === 'canvas' && standMoveArmed && (
         <div className="flex items-center justify-between rounded-xl border border-purple-400/50 bg-purple-500/15 px-3 py-2 text-xs font-semibold text-purple-100">
-          <span>Modo Stand Projetado: toque/clique no mapa para posicionar seu Stand.</span>
+          <span>
+            Mover Stand Projetado: toque dentro do anel roxo (
+            <strong>
+              {myStandMaxLabel.label} {myStandMaxLabel.rangeLabel}
+            </strong>
+            ).
+          </span>
           <button
             type="button"
             onClick={() => onSetStandMoveArmed(false)}
@@ -673,7 +803,7 @@ export function MapCanvas({
           tokens={tokens}
           tokenV2Map={tokenV2Map}
           extraMarkersV2={extraMarkersV2}
-          selectedId={selectedId}
+          selectedId={selectedStandOwnerId ?? selectedId}
           referenceTokenId={myToken?.id ?? selectedToken?.id ?? null}
           isGm={isGm}
           getVisibleLabel={getVisibleLabel}
@@ -762,16 +892,16 @@ export function MapCanvas({
               preserveAspectRatio="none"
               className="pointer-events-none absolute inset-0 h-full w-full"
             >
-              {/* Anel de alcance do Stand (elipse proporcional ao aspect_ratio) */}
+              {/* Anel de alcance do Stand */}
               {standRingInfo && !standRingInfo.ring.coversWholeScene && (
                 <ellipse
                   cx={standRingInfo.anchor.x_pct}
                   cy={standRingInfo.anchor.y_pct}
                   rx={standRingInfo.ring.rxPct}
                   ry={standRingInfo.ring.ryPct}
-                  fill="rgba(168,85,247,0.10)"
-                  stroke="rgba(192,132,252,0.75)"
-                  strokeWidth="1.5"
+                  fill="rgba(168,85,247,0.12)"
+                  stroke="rgba(192,132,252,0.85)"
+                  strokeWidth="1.8"
                   strokeDasharray="4 3"
                   vectorEffect="non-scaling-stroke"
                 />
@@ -780,26 +910,32 @@ export function MapCanvas({
               {/* Linhas ligando Usuário ao Stand Projetado */}
               {pointTokens.map((tok) => {
                 const v2 = tokenV2Map.get(tok.id);
-                if (!v2?.stand_projected || v2.stand_x_pct == null || v2.stand_y_pct == null) {
-                  return null;
-                }
+                if (!v2?.stand_projected) return null;
                 const linked = tok.ref_id ? charactersById.get(tok.ref_id) : null;
                 const maxZone = (linked?.core_data.max_zone ?? 'colado') as ZoneKey;
-                const dist = distanceMetersBetweenTokens(
+                const fallbackPos = getInitialProjectedStandPos(
                   tok,
-                  { x_pct: v2.stand_x_pct, y_pct: v2.stand_y_pct },
+                  maxZone,
                   widthMeters,
                   aspectRatio,
                 );
-                const overLimit = dist > ZONE_META[maxZone].maxMeters;
+                const sx = v2.stand_x_pct ?? fallbackPos.x_pct;
+                const sy = v2.stand_y_pct ?? fallbackPos.y_pct;
+                const dist = distanceMetersBetweenTokens(
+                  tok,
+                  { x_pct: sx, y_pct: sy },
+                  widthMeters,
+                  aspectRatio,
+                );
+                const overLimit = dist > ZONE_META[maxZone].maxMeters + 0.05;
 
                 return (
                   <line
                     key={`tether_${tok.id}`}
                     x1={tok.x_pct}
                     y1={tok.y_pct}
-                    x2={v2.stand_x_pct}
-                    y2={v2.stand_y_pct}
+                    x2={sx}
+                    y2={sy}
                     stroke={overLimit ? '#ef4444' : '#c084fc'}
                     strokeWidth="2"
                     strokeDasharray="4 3"
@@ -841,14 +977,15 @@ export function MapCanvas({
                 </>
               )}
 
-              {/* Rascunhos Efêmeros */}
+              {/* Rascunhos Efêmeros (Públicos sólidos, Secretos tracejados em azul-celeste) */}
               {sceneStrokes.map((s) => (
                 <polyline
                   key={s.id}
                   points={pointsToSvgPath(s.points)}
                   fill="none"
-                  stroke={s.color || '#f59e0b'}
+                  stroke={s.visibility === 'secret' ? '#38bdf8' : s.color || '#f59e0b'}
                   strokeWidth="2.5"
+                  strokeDasharray={s.visibility === 'secret' ? '6 4' : undefined}
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   vectorEffect="non-scaling-stroke"
@@ -858,14 +995,28 @@ export function MapCanvas({
                 <polyline
                   points={pointsToSvgPath(draftPoints)}
                   fill="none"
-                  stroke="#fbbf24"
+                  stroke={strokeVisibility === 'secret' ? '#38bdf8' : '#fbbf24'}
                   strokeWidth="2.5"
+                  strokeDasharray={strokeVisibility === 'secret' ? '6 4' : undefined}
                   strokeLinecap="round"
                   strokeLinejoin="round"
                   vectorEffect="non-scaling-stroke"
                 />
               )}
             </svg>
+
+            {/* Rótulo discreto nos rascunhos secretos (para autor e GM saberem de quem é) */}
+            {sceneStrokes
+              .filter((s) => s.visibility === 'secret' && s.points.length > 0)
+              .map((s) => (
+                <span
+                  key={`sbadge_${s.id}`}
+                  style={{ left: `${s.points[0].x}%`, top: `${s.points[0].y}%` }}
+                  className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-full whitespace-nowrap rounded border border-sky-400/50 bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold text-sky-200"
+                >
+                  🔒 {s.nick}
+                </span>
+              ))}
 
             {/* Indicação de alcance "Longe" cobrindo a cena toda */}
             {standRingInfo?.ring.coversWholeScene && (
@@ -937,7 +1088,13 @@ export function MapCanvas({
                   key={tok.id}
                   type="button"
                   onClick={(e) => {
-                    if (effectiveTool === 'draw' || effectiveTool === 'ping' || effectiveTool === 'focus' || moveArmed || standMoveArmed) {
+                    if (
+                      effectiveTool === 'draw' ||
+                      effectiveTool === 'ping' ||
+                      effectiveTool === 'focus' ||
+                      moveArmed ||
+                      standMoveArmed
+                    ) {
                       return;
                     }
                     e.stopPropagation();
@@ -964,61 +1121,105 @@ export function MapCanvas({
               );
             })}
 
-            {/* Sub-tokens de Stands Projetados */}
+            {/* Sub-tokens de Stands Projetados (Desacoplados) — com imagem do Stand e seleção independente! */}
             {pointTokens.map((tok) => {
               const v2 = tokenV2Map.get(tok.id);
-              if (!v2?.stand_projected || v2.stand_x_pct == null || v2.stand_y_pct == null) {
-                return null;
-              }
+              if (!v2?.stand_projected) return null;
+              const standSelectId = `stand:${tok.id}`;
+              const isStandSelected = selectedId === standSelectId;
               const linked = tok.ref_id ? charactersById.get(tok.ref_id) : null;
               const maxZone = (linked?.core_data.max_zone ?? 'colado') as ZoneKey;
-              const dist = distanceMetersBetweenTokens(
+              const fallbackPos = getInitialProjectedStandPos(
                 tok,
-                { x_pct: v2.stand_x_pct, y_pct: v2.stand_y_pct },
+                maxZone,
                 widthMeters,
                 aspectRatio,
               );
-              const overLimit = dist > ZONE_META[maxZone].maxMeters;
-              const standLabel = linked?.core_data.stand_name || tok.stand_name || 'Stand';
+              const sx = v2.stand_x_pct ?? fallbackPos.x_pct;
+              const sy = v2.stand_y_pct ?? fallbackPos.y_pct;
+              const dist = distanceMetersBetweenTokens(
+                tok,
+                { x_pct: sx, y_pct: sy },
+                widthMeters,
+                aspectRatio,
+              );
+              const overLimit = dist > ZONE_META[maxZone].maxMeters + 0.05;
+              const standLabel = getVisibleStandLabel(tok);
+              const standImg = canShowStandArt(tok) ? getStandArtUrl(tok) : null;
 
               return (
                 <button
                   key={`stand_${tok.id}`}
                   type="button"
                   onClick={(e) => {
-                    if (effectiveTool === 'draw' || effectiveTool === 'ping' || effectiveTool === 'focus' || moveArmed || standMoveArmed) {
+                    if (
+                      effectiveTool === 'draw' ||
+                      effectiveTool === 'ping' ||
+                      effectiveTool === 'focus' ||
+                      moveArmed ||
+                      standMoveArmed
+                    ) {
                       return;
                     }
                     e.stopPropagation();
-                    onSelectId(tok.id);
+                    onSelectId(standSelectId);
                   }}
                   style={{
-                    left: `${v2.stand_x_pct}%`,
-                    top: `${v2.stand_y_pct}%`,
+                    left: `${sx}%`,
+                    top: `${sy}%`,
                   }}
                   title={
                     overLimit
                       ? `${standLabel} fora do alcance (${formatMetersPt(dist)})`
-                      : `${standLabel} (${formatMetersPt(dist)} do Usuário)`
+                      : `${standLabel} (${formatMetersPt(dist)} do Usuário) — clique para inspecionar`
                   }
                   className="absolute z-20 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-0.5"
                 >
+                  <div className="relative">
+                    <span
+                      className={`flex h-10 w-10 items-center justify-center overflow-hidden rounded-full border-2 shadow-lg transition sm:h-11 sm:w-11 ${
+                        overLimit
+                          ? 'border-red-400 bg-red-950/90 text-red-200'
+                          : isStandSelected
+                            ? 'scale-110 border-amber-300 bg-purple-950 ring-2 ring-purple-400/80'
+                            : 'border-purple-400 bg-purple-950/90 text-purple-200 hover:scale-105'
+                      }`}
+                    >
+                      {standImg ? (
+                        <img
+                          src={standImg}
+                          alt={standLabel}
+                          draggable={false}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : overLimit ? (
+                        <AlertTriangle className="h-4 w-4" />
+                      ) : (
+                        <Sparkles className="h-4 w-4" />
+                      )}
+                    </span>
+
+                    <span
+                      title="Stand desacoplado"
+                      className={`absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border shadow ${
+                        overLimit
+                          ? 'border-red-300 bg-red-600 text-white'
+                          : 'border-purple-200 bg-purple-600 text-white'
+                      }`}
+                    >
+                      {overLimit ? (
+                        <AlertTriangle className="h-2.5 w-2.5" />
+                      ) : (
+                        <Sparkles className="h-2.5 w-2.5" />
+                      )}
+                    </span>
+                  </div>
+
                   <span
-                    className={`flex h-7 w-7 items-center justify-center rounded-full border-2 shadow-lg ${
+                    className={`max-w-28 truncate rounded border px-1.5 py-0.5 text-[9px] font-bold shadow ${
                       overLimit
-                        ? 'border-red-400 bg-red-950/90 text-red-200'
-                        : 'border-purple-300 bg-purple-950/90 text-purple-200'
-                    }`}
-                  >
-                    {overLimit ? (
-                      <AlertTriangle className="h-3.5 w-3.5" />
-                    ) : (
-                      <Sparkles className="h-3.5 w-3.5" />
-                    )}
-                  </span>
-                  <span
-                    className={`max-w-24 truncate rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-bold ${
-                      overLimit ? 'text-red-300' : 'text-purple-200'
+                        ? 'border-red-500/50 bg-zinc-950/95 text-red-300'
+                        : 'border-purple-500/40 bg-zinc-950/95 text-purple-200'
                     }`}
                   >
                     {standLabel}
@@ -1049,7 +1250,13 @@ export function MapCanvas({
                   key={tok.id}
                   type="button"
                   onClick={(e) => {
-                    if (effectiveTool === 'draw' || effectiveTool === 'ping' || effectiveTool === 'focus' || moveArmed || standMoveArmed) {
+                    if (
+                      effectiveTool === 'draw' ||
+                      effectiveTool === 'ping' ||
+                      effectiveTool === 'focus' ||
+                      moveArmed ||
+                      standMoveArmed
+                    ) {
                       return;
                     }
                     e.stopPropagation();
@@ -1090,9 +1297,9 @@ export function MapCanvas({
                     </div>
 
                     {/* Badges V2 */}
-                    {v2?.stand_summoned && (
+                    {v2?.stand_summoned && !v2.stand_projected && (
                       <span
-                        title={v2.stand_projected ? 'Stand Projetado' : 'Stand Invocado'}
+                        title="Stand Invocado (acoplado)"
                         className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-purple-300 bg-purple-600 text-white shadow"
                       >
                         <Sparkles className="h-2.5 w-2.5" />
@@ -1136,7 +1343,13 @@ export function MapCanvas({
                   key={marker.id}
                   type="button"
                   onClick={(e) => {
-                    if (effectiveTool === 'draw' || effectiveTool === 'ping' || effectiveTool === 'focus' || moveArmed || standMoveArmed) {
+                    if (
+                      effectiveTool === 'draw' ||
+                      effectiveTool === 'ping' ||
+                      effectiveTool === 'focus' ||
+                      moveArmed ||
+                      standMoveArmed
+                    ) {
                       return;
                     }
                     e.stopPropagation();

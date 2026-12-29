@@ -9,6 +9,8 @@ import {
   Map as MapIcon,
   MapPin,
   Plus,
+  Search,
+  Swords,
   Tag,
   Users,
   X,
@@ -19,8 +21,10 @@ import type {
   BoardV2RoomState,
   Character,
   CharacterVisibility,
+  CombatState,
   Condition,
   CustomClock,
+  EntityTemplate,
   ParticipantMe,
   ParticipantPublic,
   Prompt,
@@ -34,18 +38,23 @@ import type {
   VisibilityScope,
 } from '../../types';
 import { api, type SessionCreds } from '../../lib/supabase';
+import { useRoom } from '../../store/RoomContext';
 import {
   InspectCardModal,
   inspectFromAlly,
   inspectFromCharacter,
   inspectFromToken,
+  type InspectFocus,
   type InspectTarget,
 } from '../../components/InspectCardModal';
 import { VisibilityControls } from '../../components/VisibilityControls';
 import { ActionComposer } from './ActionComposer';
 import { BoardTopBar } from './BoardTopBar';
+import { CombatPanel } from './CombatPanel';
 import { GmPlayersDrawer } from './GmPlayersDrawer';
+import { JoJoFxOverlay } from './JoJoFxOverlay';
 import { MapCanvas } from './MapCanvas';
+import { MysteryPanel } from './MysteryPanel';
 import { PlayerDockHud } from './PlayerDockHud';
 import { PriorityModals } from './PriorityModals';
 import { QuickRefModal } from './QuickRefModal';
@@ -62,7 +71,9 @@ interface BoardPageProps {
   scenes: Scene[];
   activeScene: Scene | null;
   tokens: SceneToken[];
+  templates: EntityTemplate[];
   customClocks: CustomClock[];
+  combatState: CombatState;
   conditions: Condition[];
   rollLogs: RollLog[];
   prompts: Prompt[];
@@ -79,7 +90,7 @@ interface BoardPageProps {
   onOpenStudio?: () => void;
 }
 
-type SidebarTab = 'gm' | 'feed' | 'selection' | 'scene';
+type SidebarTab = 'gm' | 'feed' | 'combat' | 'mystery' | 'selection' | 'scene';
 type MobileTab = 'map' | SidebarTab;
 
 const MUTE_STORAGE_KEY = 'stand_vtt_board_muted';
@@ -102,7 +113,9 @@ export function BoardPage({
   scenes,
   activeScene,
   tokens,
+  templates,
   customClocks,
+  combatState,
   conditions,
   rollLogs,
   prompts,
@@ -122,6 +135,7 @@ export function BoardPage({
   const [moveArmed, setMoveArmed] = useState(false);
   const [standMoveArmed, setStandMoveArmed] = useState(false);
   const [inspectingTokenId, setInspectingTokenId] = useState<string | null>(null);
+  const [inspectingFocus, setInspectingFocus] = useState<InspectFocus>('combined');
   const [inspectingCharId, setInspectingCharId] = useState<string | null>(null);
   const [inspectAsPlayer, setInspectAsPlayer] = useState(false);
   const [savingVisibility, setSavingVisibility] = useState(false);
@@ -130,7 +144,7 @@ export function BoardPage({
   const [muted, setMuted] = useState<boolean>(() => loadMuted());
   const [sidebarTab, setSidebarTab] = useState<SidebarTab>(isGm ? 'gm' : 'feed');
   const [mobileTab, setMobileTab] = useState<MobileTab>('map');
-  const [composerTab, setComposerTab] = useState<'action' | 'secret'>('action');
+  const [composerTab, setComposerTab] = useState<'action' | 'secret'>('secret');
   const [preselectedPrepId, setPreselectedPrepId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -144,6 +158,8 @@ export function BoardPage({
   const [sceneTagPersistent, setSceneTagPersistent] = useState(false);
   const [busySceneTag, setBusySceneTag] = useState(false);
 
+  const { lastFx, clearLastFx } = useRoom();
+
   const {
     pings,
     strokes,
@@ -154,7 +170,7 @@ export function BoardPage({
     clearStrokes,
     sendCameraFocus,
     clearCameraFocus,
-  } = useBoardBroadcast(room.id, me);
+  } = useBoardBroadcast(room.id, me, participants);
 
   const roomV2 = overlay?.room_v2 ?? null;
   const globalMoveLocked = Boolean(roomV2?.global_move_locked);
@@ -223,8 +239,21 @@ export function BoardPage({
     return ids.size;
   }, [isGm, prompts, secretPrompts]);
 
+  const selectedStandOwnerId =
+    selectedId && selectedId.startsWith('stand:') ? selectedId.slice('stand:'.length) : null;
+
   useEffect(() => {
     if (!selectedId) return;
+    if (selectedStandOwnerId) {
+      const ownerV2 = tokenV2Map.get(selectedStandOwnerId);
+      const ownerExists = tokens.some((t) => t.id === selectedStandOwnerId);
+      if (!ownerExists || !ownerV2?.stand_projected) {
+        setSelectedId(null);
+        setMoveArmed(false);
+        setStandMoveArmed(false);
+      }
+      return;
+    }
     const stillExists =
       tokens.some((t) => t.id === selectedId) || extraMarkersV2.some((m) => m.id === selectedId);
     if (!stillExists) {
@@ -232,22 +261,28 @@ export function BoardPage({
       setMoveArmed(false);
       setStandMoveArmed(false);
     }
-  }, [selectedId, tokens, extraMarkersV2]);
+  }, [selectedId, selectedStandOwnerId, tokens, extraMarkersV2, tokenV2Map]);
 
-  const selectedToken = useMemo(
-    () => (selectedId ? (tokens.find((t) => t.id === selectedId) ?? null) : null),
-    [selectedId, tokens],
-  );
+  const selectedToken = useMemo(() => {
+    if (!selectedId) return null;
+    if (selectedStandOwnerId) {
+      return tokens.find((t) => t.id === selectedStandOwnerId) ?? null;
+    }
+    return tokens.find((t) => t.id === selectedId) ?? null;
+  }, [selectedId, selectedStandOwnerId, tokens]);
 
   const selectedMarker = useMemo(
     () => (selectedId ? (extraMarkersV2.find((m) => m.id === selectedId) ?? null) : null),
     [selectedId, extraMarkersV2],
   );
 
-  const selectedTokenV2 = useMemo(
-    () => (selectedId ? (tokenV2Map.get(selectedId) ?? selectedMarker ?? null) : null),
-    [selectedId, tokenV2Map, selectedMarker],
-  );
+  const selectedTokenV2 = useMemo(() => {
+    if (!selectedId) return null;
+    if (selectedStandOwnerId) {
+      return tokenV2Map.get(selectedStandOwnerId) ?? null;
+    }
+    return tokenV2Map.get(selectedId) ?? selectedMarker ?? null;
+  }, [selectedId, selectedStandOwnerId, tokenV2Map, selectedMarker]);
 
   const selectedLinkedChar = useMemo<Character | null>(() => {
     if (!selectedToken || selectedToken.entity_type !== 'character' || !selectedToken.ref_id) {
@@ -287,12 +322,24 @@ export function BoardPage({
         inspectingDirectChar,
         owner?.nick ?? 'Jogador',
         owner?.color ?? '#f59e0b',
-        { asPlayerPreview: isGm ? inspectAsPlayer : true, showAllyHealth: room.settings.show_ally_health },
+        {
+          asPlayerPreview: isGm ? inspectAsPlayer : true,
+          showAllyHealth: room.settings.show_ally_health,
+          focus: 'combined',
+        },
       );
     }
 
     if (!inspectingToken) return null;
     if (inspectingToken.entity_type === 'character' && inspectingToken.ref_id) {
+      const tokV2 = tokenV2Map.get(inspectingToken.id);
+      const effectiveFocus: InspectFocus =
+        inspectingFocus === 'stand_only'
+          ? 'stand_only'
+          : tokV2?.stand_projected
+            ? 'user_only'
+            : 'combined';
+
       if (inspectingLinkedChar) {
         const owner = participantsById.get(inspectingLinkedChar.participant_id);
         const asPreview =
@@ -305,11 +352,15 @@ export function BoardPage({
           inspectingLinkedChar,
           owner?.nick ?? inspectingToken.label,
           owner?.color ?? inspectingToken.color ?? '#f59e0b',
-          { asPlayerPreview: asPreview, showAllyHealth: room.settings.show_ally_health },
+          {
+            asPlayerPreview: asPreview,
+            showAllyHealth: room.settings.show_ally_health,
+            focus: effectiveFocus,
+          },
         );
       }
       const ally = allySummaries.find((a) => a.character_id === inspectingToken.ref_id);
-      if (ally) return inspectFromAlly(ally);
+      if (ally) return inspectFromAlly(ally, { focus: effectiveFocus });
     }
     return inspectFromToken(inspectingToken, {
       asPlayerPreview: !isGm || inspectAsPlayer,
@@ -317,9 +368,11 @@ export function BoardPage({
   }, [
     inspectingDirectChar,
     inspectingToken,
+    inspectingFocus,
     inspectingLinkedChar,
     allySummaries,
     participantsById,
+    tokenV2Map,
     isGm,
     myCharacter,
     inspectAsPlayer,
@@ -365,6 +418,56 @@ export function BoardPage({
     return tok.visibility_config?.show_portrait !== false;
   }
 
+  function getStandArtUrl(tok: SceneToken): string | null {
+    if (tok.entity_type === 'character' && tok.ref_id) {
+      if (myCharacter && tok.ref_id === myCharacter.id) {
+        const ownArt = myCharacter.optional_data.stand_art_url;
+        return typeof ownArt === 'string' && ownArt ? ownArt : tok.stand_art_url ?? null;
+      }
+      const gmChar = allCharacters.find((c) => c.id === tok.ref_id);
+      if (gmChar) {
+        const art = gmChar.optional_data.stand_art_url;
+        return typeof art === 'string' && art ? art : tok.stand_art_url ?? null;
+      }
+      const ally = findLinkedAlly(tok);
+      if (ally?.stand_art_url) return ally.stand_art_url;
+    }
+    return tok.stand_art_url ?? null;
+  }
+
+  function canShowStandArt(tok: SceneToken): boolean {
+    const url = getStandArtUrl(tok);
+    if (!url) return false;
+    if (isGm) return true;
+    if (tok.entity_type === 'character') {
+      if (myCharacter && tok.ref_id === myCharacter.id) return true;
+      const ally = findLinkedAlly(tok);
+      if (ally) return ally.inspectable !== false && ally.visibility?.show_stand_art !== false;
+    }
+    return tok.visibility_config?.show_stand_art !== false;
+  }
+
+  function getVisibleStandLabel(tok: SceneToken): string {
+    if (tok.entity_type === 'character' && tok.ref_id) {
+      if (myCharacter && tok.ref_id === myCharacter.id) {
+        return myCharacter.core_data.stand_name || tok.stand_name || 'Stand';
+      }
+      if (isGm) {
+        const gmChar = allCharacters.find((c) => c.id === tok.ref_id);
+        return gmChar?.core_data.stand_name || tok.stand_name || 'Stand';
+      }
+      const ally = findLinkedAlly(tok);
+      if (ally) {
+        if (ally.inspectable === false || ally.visibility?.show_stand_name === false) {
+          return 'Stand ???';
+        }
+        return ally.stand_name || tok.stand_name || 'Stand';
+      }
+    }
+    if (!isGm && tok.visibility_config?.show_stand_name === false) return 'Stand ???';
+    return tok.stand_name || 'Stand';
+  }
+
   function canInspectToken(tok: SceneToken): boolean {
     if (isGm) return true;
     if (tok.entity_type === 'character') {
@@ -382,14 +485,21 @@ export function BoardPage({
       selectedToken.ref_id === myCharacter.id,
   );
 
+  const isSelectedMyMarker = Boolean(
+    selectedMarker && selectedMarker.owner_participant_id === me.id,
+  );
+
   const { canMoveSelected, moveBlockedReason } = useMemo(() => {
     if (!selectedToken && !selectedMarker) {
+      return { canMoveSelected: false, moveBlockedReason: undefined };
+    }
+    if (selectedStandOwnerId) {
       return { canMoveSelected: false, moveBlockedReason: undefined };
     }
     if (isGm) {
       return { canMoveSelected: true, moveBlockedReason: undefined };
     }
-    if (!isSelectedMyChar) {
+    if (!isSelectedMyChar && !isSelectedMyMarker) {
       return { canMoveSelected: false, moveBlockedReason: undefined };
     }
     if (globalMoveLocked) {
@@ -399,7 +509,16 @@ export function BoardPage({
       return { canMoveSelected: false, moveBlockedReason: 'Sua posição foi travada pelo Mestre.' };
     }
     return { canMoveSelected: true, moveBlockedReason: undefined };
-  }, [selectedToken, selectedMarker, isGm, isSelectedMyChar, globalMoveLocked, selectedTokenV2]);
+  }, [
+    selectedToken,
+    selectedMarker,
+    selectedStandOwnerId,
+    isGm,
+    isSelectedMyChar,
+    isSelectedMyMarker,
+    globalMoveLocked,
+    selectedTokenV2,
+  ]);
 
   function handleSelectId(nextId: string | null) {
     setSelectedId(nextId);
@@ -521,10 +640,17 @@ export function BoardPage({
             creds={creds}
             isGm={isGm}
             sceneId={activeScene.id}
+            sceneWidthMeters={Number(activeScene.width_meters) || 25}
+            sceneAspectRatio={Number(activeScene.aspect_ratio) || 1.778}
+            selectedIsStand={Boolean(selectedStandOwnerId)}
             token={selectedToken}
             tokenV2={selectedTokenV2}
             visibleLabel={
-              selectedToken ? getVisibleLabel(selectedToken) : (selectedMarker?.label ?? 'Marca')
+              selectedStandOwnerId && selectedToken
+                ? getVisibleStandLabel(selectedToken)
+                : selectedToken
+                  ? getVisibleLabel(selectedToken)
+                  : (selectedMarker?.label ?? 'Marca')
             }
             canInspect={selectedToken ? canInspectToken(selectedToken) : false}
             canMove={canMoveSelected}
@@ -549,6 +675,7 @@ export function BoardPage({
               setVisibilityError(null);
               setInspectAsPlayer(false);
               setInspectingCharId(null);
+              setInspectingFocus(selectedStandOwnerId ? 'stand_only' : 'combined');
               setInspectingTokenId(selectedToken.id);
             }}
             onCameraFocus={(xPct, yPct, label) => {
@@ -828,6 +955,7 @@ export function BoardPage({
           creds={creds}
           roomMode={room.mode}
           rulesConfig={rulesConfig}
+          comboState={room.combo_state}
           allCharacters={allCharacters}
           participants={participants}
           tokens={tokens}
@@ -860,7 +988,9 @@ export function BoardPage({
           comboState={room.combo_state}
           myCharacter={myCharacter}
           allCharacters={allCharacters}
+          participants={participants}
           tokens={tokens}
+          templates={templates}
           narrativeTags={narrativeTags}
           rollLogs={rollLogs}
           secretRolls={secretRolls}
@@ -873,20 +1003,123 @@ export function BoardPage({
       );
     }
 
+    if (tab === 'combat') {
+      return (
+        <CombatPanel
+          creds={creds}
+          me={me}
+          isGm={isGm}
+          room={room}
+          roomV2={roomV2}
+          scenes={scenes}
+          activeSceneId={activeScene?.id ?? null}
+          combatState={combatState}
+          combatV2={overlay?.combat_v2 ?? null}
+          rulesConfig={rulesConfig}
+          conditions={conditions}
+          customClocks={customClocks}
+          allCharacters={allCharacters}
+          participants={participants}
+          prompts={prompts}
+          tokens={tokens}
+          templates={templates}
+          onRoomV2Updated={handleRoomV2Updated}
+          onRefresh={onRefresh}
+          onError={setError}
+        />
+      );
+    }
+
+    if (tab === 'mystery') {
+      return (
+        <MysteryPanel
+          creds={creds}
+          me={me}
+          isGm={isGm}
+          room={room}
+          roomV2={roomV2}
+          activeSceneId={activeScene?.id ?? null}
+          combatState={combatState}
+          combatV2={overlay?.combat_v2 ?? null}
+          rulesConfig={rulesConfig}
+          allCharacters={allCharacters}
+          participants={participants}
+          tokens={tokens}
+          onRoomV2Updated={handleRoomV2Updated}
+          onSelectTokenId={(id) => {
+            handleSelectId(id);
+            setMobileTab('map');
+          }}
+          onRefresh={onRefresh}
+          onError={setError}
+        />
+      );
+    }
+
     if (tab === 'selection') return renderSelectionPanel();
     return renderSceneInfoPanel();
   }
 
-  const sidebarTabs: ReadonlyArray<{ key: SidebarTab; label: string; badge?: number }> = isGm
+  const cluesCount = roomV2?.clues_board?.length ?? 0;
+  const mysteryTabLabel = room.mode === 'modo_a' ? 'Mistério' : 'Pistas';
+  const pendingRollReqCount = prompts.filter(
+    (p) => p.status === 'pending' && p.kind === 'interaction_request',
+  ).length;
+  const hasCombatQueue =
+    combatState.phase === 'active' ||
+    (combatState.phase === 'idle' && combatState.turn_order.length > 0);
+  const showCombatTab =
+    isGm || room.mode === 'modo_b' || combatState.phase !== 'idle' || hasCombatQueue;
+  const activeCombatEntry = hasCombatQueue
+    ? (combatState.turn_order[combatState.active_turn_index] ?? null)
+    : null;
+  const isMyCombatTurn =
+    activeCombatEntry !== null &&
+    activeCombatEntry.kind === 'player' &&
+    activeCombatEntry.ref_id === me.id;
+
+  const sidebarTabs: ReadonlyArray<{
+    key: SidebarTab;
+    label: string;
+    badge?: number;
+    accent?: 'purple' | 'red';
+  }> = isGm
     ? [
         { key: 'gm', label: 'Mestre', badge: pendingGmCount },
         { key: 'feed', label: 'Dados' },
+        {
+          key: 'combat',
+          label: 'Combate',
+          badge: pendingRollReqCount,
+          accent: room.mode === 'modo_b' ? 'red' : undefined,
+        },
+        {
+          key: 'mystery',
+          label: mysteryTabLabel,
+          badge: room.mode === 'modo_a' ? undefined : cluesCount,
+          accent: room.mode === 'modo_a' ? 'purple' : undefined,
+        },
         { key: 'selection', label: 'Seleção' },
         { key: 'scene', label: 'Cena' },
       ]
     : [
-        { key: 'feed', label: 'Dados & Feed' },
-        { key: 'selection', label: 'Seleção & Tags' },
+        { key: 'feed', label: 'Dados' },
+        ...(showCombatTab
+          ? [
+              {
+                key: 'combat' as const,
+                label: 'Combate',
+                accent: room.mode === 'modo_b' ? ('red' as const) : undefined,
+              },
+            ]
+          : []),
+        {
+          key: 'mystery',
+          label: mysteryTabLabel,
+          badge: cluesCount,
+          accent: room.mode === 'modo_a' ? 'purple' : undefined,
+        },
+        { key: 'selection', label: 'Seleção' },
         { key: 'scene', label: 'Cena' },
       ];
 
@@ -910,10 +1143,20 @@ export function BoardPage({
         onError={setError}
       />
 
-      {/* Modais Prioritários (Pedido de Teste / Ação Secreta / Preparação Julgada / Sussurro) */}
+      {/* JoJo FX Overlay (Menacing, Cut-In, To Be Continued, Banner de Modo) */}
+      <JoJoFxOverlay
+        enabled={Boolean(room.settings.jojo_fx)}
+        lastFx={lastFx}
+        onClearFx={clearLastFx}
+      />
+
+      {/* Modais Prioritários (Reação / Pedido de Teste / Ação Secreta / Preparação Julgada / Sussurro) */}
       <PriorityModals
         creds={creds}
         me={me}
+        myCharacter={myCharacter}
+        myTokenId={myToken?.id ?? null}
+        conditions={conditions}
         rulesConfig={rulesConfig}
         comboState={room.combo_state}
         prompts={prompts}
@@ -921,6 +1164,38 @@ export function BoardPage({
         onRefresh={onRefresh}
         onError={setError}
       />
+
+      {/* Mini-banner de Vez Atual quando o Combate está ativo */}
+      {hasCombatQueue && activeCombatEntry && (
+        <div
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs ${
+            isMyCombatTurn
+              ? 'border-amber-400 bg-amber-500/15 text-amber-100'
+              : 'border-red-500/40 bg-red-500/10 text-red-100'
+          }`}
+        >
+          <span className="inline-flex items-center gap-2 font-bold">
+            <Swords className="h-3.5 w-3.5" />
+            Rodada {combatState.round_number} • Vez de:{' '}
+            <strong className="text-white">{activeCombatEntry.label}</strong>
+            {isMyCombatTurn && (
+              <span className="rounded bg-amber-400 px-1.5 py-0.5 text-[10px] font-black text-zinc-950">
+                SUA VEZ!
+              </span>
+            )}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarTab('combat');
+              setMobileTab('combat');
+            }}
+            className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] font-bold text-amber-300 hover:border-amber-400"
+          >
+            Abrir Combate
+          </button>
+        </div>
+      )}
 
       {/* Alerta de erro */}
       {error && (
@@ -946,6 +1221,8 @@ export function BoardPage({
         character={myCharacter}
         myToken={myToken}
         myTokenV2={myTokenV2}
+        sceneWidthMeters={Number(activeScene?.width_meters) || 25}
+        sceneAspectRatio={Number(activeScene?.aspect_ratio) || 1.778}
         standMoveArmed={standMoveArmed}
         rulesConfig={rulesConfig}
         conditions={conditions}
@@ -976,6 +1253,10 @@ export function BoardPage({
             ['map', 'Mapa', MapIcon, 0],
             ...(isGm ? ([['gm', 'Mestre', Crown, pendingGmCount]] as const) : []),
             ['feed', 'Dados', Dices, 0],
+            ...(showCombatTab
+              ? ([['combat', 'Combate', Swords, isGm ? pendingRollReqCount : 0]] as const)
+              : []),
+            ['mystery', mysteryTabLabel, Search, cluesCount],
             ['selection', 'Seleção', Layers, 0],
             ['scene', 'Cena', Compass, 0],
           ] as const
@@ -1028,7 +1309,10 @@ export function BoardPage({
               strokes={strokes}
               cameraFocus={cameraFocus}
               getVisibleLabel={getVisibleLabel}
+              getVisibleStandLabel={getVisibleStandLabel}
+              getStandArtUrl={getStandArtUrl}
               canShowPortrait={canShowPortrait}
+              canShowStandArt={canShowStandArt}
               canInspectToken={canInspectToken}
               canMoveSelected={canMoveSelected}
               onSelectId={handleSelectId}
@@ -1038,6 +1322,7 @@ export function BoardPage({
                 setVisibilityError(null);
                 setInspectAsPlayer(false);
                 setInspectingCharId(null);
+                setInspectingFocus('combined');
                 setInspectingTokenId(tok.id);
               }}
               onSendPing={sendPing}
@@ -1075,6 +1360,8 @@ export function BoardPage({
             rulesConfig={rulesConfig}
             character={myCharacter}
             myToken={myToken}
+            tokens={tokens}
+            selectedTokenId={selectedToken?.id ?? null}
             activeSecretPreps={myActiveSecretPreps}
             initialTab={composerTab}
             preselectedPrepId={preselectedPrepId}
@@ -1086,16 +1373,24 @@ export function BoardPage({
 
         {/* Coluna Direita: Gaveta Mestre / Dados & Feed / Seleção & Tags / Cena & 5 Peças */}
         <aside className={mobileTab === 'map' ? 'hidden space-y-3 lg:block' : 'space-y-3'}>
-          <div className="hidden rounded-xl border border-zinc-800 bg-zinc-900/70 p-1 lg:flex">
+          <div className="hidden flex-wrap gap-1 rounded-xl border border-zinc-800 bg-zinc-900/70 p-1 lg:flex">
             {sidebarTabs.map((t) => (
               <button
                 key={t.key}
                 type="button"
                 onClick={() => setSidebarTab(t.key)}
-                className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg py-1.5 text-[11px] font-bold transition ${
+                className={`inline-flex flex-1 items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-bold transition ${
                   sidebarTab === t.key
-                    ? 'bg-zinc-800 text-amber-300'
-                    : 'text-zinc-400 hover:text-zinc-200'
+                    ? t.accent === 'red'
+                      ? 'bg-red-500/25 text-red-200'
+                      : t.accent === 'purple'
+                        ? 'bg-purple-500/25 text-purple-200'
+                        : 'bg-zinc-800 text-amber-300'
+                    : t.accent === 'red'
+                      ? 'text-red-300/80 hover:text-red-200'
+                      : t.accent === 'purple'
+                        ? 'text-purple-300/80 hover:text-purple-200'
+                        : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
                 {t.label}
@@ -1122,6 +1417,7 @@ export function BoardPage({
         onClose={() => {
           setInspectingTokenId(null);
           setInspectingCharId(null);
+          setInspectingFocus('combined');
           setInspectAsPlayer(false);
           setVisibilityError(null);
         }}

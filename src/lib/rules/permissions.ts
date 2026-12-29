@@ -374,6 +374,7 @@ const RPC_ERROR_PT: Record<string, string> = {
   CANNOT_UPGRADE_BLIND_ROLL: 'Rolagens cegas não podem ser alteradas com Kakugo.',
   ROLL_NOT_FOUND: 'Rolagem não encontrada.',
   INVALID_MODE: 'Modo de sala inválido.',
+  INVALID_HISTORY_SCOPE: 'Escopo de limpeza de histórico inválido.',
 };
 
 export function translateRpcError(rawMessage: string): string {

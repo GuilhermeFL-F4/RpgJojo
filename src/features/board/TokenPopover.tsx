@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Backpack,
+  Compass,
   Copy,
   Crosshair,
   Eye,
@@ -28,14 +29,24 @@ import type {
   SceneTokenV2,
   VisibilityScope,
   WoundSeverity,
+  ZoneKey,
 } from '../../types';
 import { api, type SessionCreds } from '../../lib/supabase';
 import { getHealthLabel, getHealthLabelPt } from '../../lib/rules/wounds';
+import {
+  ZONE_META,
+  distanceMetersBetweenTokens,
+  formatMetersPt,
+  getInitialProjectedStandPos,
+} from '../../lib/rules/zones';
 
 interface TokenPopoverProps {
   creds: SessionCreds;
   isGm: boolean;
   sceneId: string;
+  sceneWidthMeters: number;
+  sceneAspectRatio: number;
+  selectedIsStand?: boolean;
   token: SceneToken | null;
   tokenV2: SceneTokenV2 | null;
   visibleLabel: string;
@@ -65,6 +76,9 @@ export function TokenPopover({
   creds,
   isGm,
   sceneId,
+  sceneWidthMeters,
+  sceneAspectRatio,
+  selectedIsStand = false,
   token,
   tokenV2,
   visibleLabel,
@@ -107,6 +121,12 @@ export function TokenPopover({
   const [markerLabel, setMarkerLabel] = useState(tokenV2?.label ?? token?.label ?? '');
   const [markerNote, setMarkerNote] = useState(tokenV2?.layer_1 ?? token?.layer_1 ?? '');
   const [editingMarker, setEditingMarker] = useState(false);
+
+  // Editor rápido de Hotspot (Mestre)
+  const [hotspotEditorOpen, setHotspotEditorOpen] = useState(false);
+  const [hsLabel, setHsLabel] = useState(token?.hotspot_config?.label ?? 'Investigar a fundo');
+  const [hsStat, setHsStat] = useState(token?.hotspot_config?.stat ?? 'Mente');
+  const [hsMod, setHsMod] = useState<number>(Number(token?.hotspot_config?.modifier ?? 0));
 
   const activeId = token?.id ?? tokenV2?.id ?? null;
   if (!activeId) return null;
@@ -188,11 +208,21 @@ export function TokenPopover({
     await runAction(
       'stand',
       async () => {
+        const maxZone = ((linkedCharacter?.core_data.max_zone || 'colado') as ZoneKey);
+        const pos = projected
+          ? getInitialProjectedStandPos(
+              { x_pct: xPct, y_pct: yPct },
+              maxZone,
+              sceneWidthMeters,
+              sceneAspectRatio,
+            )
+          : { x_pct: xPct, y_pct: yPct };
+
         await api.playerMoveOwnStand(creds, {
           summoned,
           projected,
-          standXPct: projected ? Math.min(96, xPct + 5) : xPct,
-          standYPct: projected ? Math.max(4, yPct - 4) : yPct,
+          standXPct: pos.x_pct,
+          standYPct: pos.y_pct,
         });
         await onRefresh();
       },
@@ -225,17 +255,40 @@ export function TokenPopover({
     );
   }
 
-  async function handleRequestInteraction() {
-    if (!token || !interactionMsg.trim()) return;
+  async function handleRequestInteraction(customMessage?: string) {
+    const finalMsg = (customMessage ?? interactionMsg).trim();
+    if (!token || !finalMsg) return;
     await runAction(
       'interact',
       async () => {
-        await api.playerRequestInteraction(creds, token.id, interactionMsg.trim());
+        await api.playerRequestInteraction(creds, token.id, finalMsg);
         setInteractionMsg('');
         setShowInteractionInput(false);
         await onRefresh();
       },
       'Erro ao enviar pedido de interação.',
+    );
+  }
+
+  async function handleSaveHotspot(enabled: boolean) {
+    if (!token) return;
+    await runAction(
+      'hotspot',
+      async () => {
+        const updated = await api.gmUpdateToken(creds, token.id, {
+          hotspot_config: {
+            enabled,
+            label: hsLabel.trim() || 'Investigar a fundo',
+            stat: hsStat.trim() || 'Mente',
+            modifier: hsMod,
+            reason: `${token.label}: ${hsLabel.trim() || 'Investigar'}`,
+          },
+        });
+        setHotspotEditorOpen(false);
+        if (onTokenUpdated) onTokenUpdated(updated);
+        else await onRefresh();
+      },
+      'Erro ao salvar hotspot.',
     );
   }
 
@@ -369,6 +422,114 @@ export function TokenPopover({
       ? getHealthLabelPt(getHealthLabel(token.current_wounds))
       : null;
 
+  // Painel contextual dedicado quando o sub-token do STAND DESACOPLADO está selecionado!
+  if (selectedIsStand && token && tokenV2?.stand_projected) {
+    const standX = tokenV2.stand_x_pct ?? xPct;
+    const standY = tokenV2.stand_y_pct ?? yPct;
+    const maxZone = (linkedCharacter?.core_data.max_zone || 'colado') as ZoneKey;
+    const distMeters = distanceMetersBetweenTokens(
+      { x_pct: xPct, y_pct: yPct },
+      { x_pct: standX, y_pct: standY },
+      sceneWidthMeters,
+      sceneAspectRatio,
+    );
+
+    return (
+      <section className="space-y-3 rounded-2xl border border-purple-500/40 bg-zinc-900/85 p-3.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="flex items-center gap-1.5 truncate text-sm font-bold text-purple-200">
+              <Sparkles className="h-4 w-4 shrink-0 text-purple-400" />
+              {visibleLabel}
+            </h3>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-zinc-400">
+              <span className="rounded bg-purple-500/20 px-1.5 py-0.5 font-bold uppercase text-purple-200">
+                Stand Desacoplado
+              </span>
+              <span className="font-mono">
+                {formatMetersPt(distMeters)} do Usuário
+              </span>
+              {linkedCharacter && (
+                <span>
+                  • Alcance {ZONE_META[maxZone].label} ({ZONE_META[maxZone].rangeLabel})
+                </span>
+              )}
+            </div>
+          </div>
+          {busy && <Loader2 className="h-4 w-4 shrink-0 animate-spin text-purple-400" />}
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {canInspect ? (
+            <button
+              type="button"
+              onClick={onOpenInspect}
+              className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-purple-500/40 bg-purple-500/15 px-2.5 py-1.5 text-xs font-bold text-purple-100 transition hover:bg-purple-500/25"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {isGm ? 'Card / Visib. (Stand)' : 'Checar Stand'}
+            </button>
+          ) : (
+            <span className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-500">
+              <EyeOff className="h-3.5 w-3.5" />
+              Stand oculto
+            </span>
+          )}
+
+          {isMyCharacterToken && (
+            <>
+              <button
+                type="button"
+                onClick={onToggleStandMoveArm}
+                className={`inline-flex flex-1 items-center justify-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-bold transition ${
+                  standMoveArmed
+                    ? 'bg-amber-300 text-zinc-950'
+                    : 'bg-purple-500 text-white hover:bg-purple-400'
+                }`}
+              >
+                <Move className="h-3.5 w-3.5" />
+                {standMoveArmed ? 'Cancelar' : 'Mover Stand'}
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handlePlayerStandToggle(true, false)}
+                className="w-full rounded-xl border border-zinc-700 bg-zinc-950 py-1.5 text-xs font-semibold text-zinc-200 hover:border-purple-400 hover:text-purple-200 disabled:opacity-40"
+              >
+                Acoplar ao Usuário
+              </button>
+            </>
+          )}
+        </div>
+
+        {isGm && (
+          <div className="flex flex-wrap gap-1.5 border-t border-zinc-800 pt-2.5">
+            {linkedCharacter && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() =>
+                  void handleGmQuickCharPatch({ stand_summoned: true, stand_projected: false })
+                }
+                className="flex-1 rounded-lg border border-purple-500/40 bg-zinc-950 px-2 py-1.5 text-[11px] font-semibold text-purple-200 hover:bg-purple-500/15"
+              >
+                Acoplar (GM)
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => onCameraFocus(standX, standY, visibleLabel)}
+              className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-[11px] font-semibold text-zinc-200 hover:border-sky-400 hover:text-sky-300"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              Focar Mesa
+            </button>
+          </div>
+        )}
+      </section>
+    );
+  }
+
   return (
     <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-3.5">
       {/* Topo */}
@@ -406,10 +567,18 @@ export function TokenPopover({
       )}
 
       {/* Aviso de bloqueio de movimento (jogador) */}
-      {!isGm && isMyCharacterToken && !canMove && moveBlockedReason && (
+      {!isGm && (isMyCharacterToken || isMarker) && !canMove && moveBlockedReason && (
         <p className="inline-flex w-full items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200">
           <Lock className="h-3.5 w-3.5 shrink-0" />
           {moveBlockedReason}
+        </p>
+      )}
+
+      {/* Aviso quando o Stand do Usuário está desacoplado */}
+      {token?.entity_type === 'character' && tokenV2?.stand_projected && (
+        <p className="rounded-lg border border-purple-500/30 bg-purple-500/10 px-2.5 py-1.5 text-[11px] text-purple-200">
+          Stand desacoplado: a inspeção deste token mostra apenas dados do Usuário até o Stand
+          acoplar novamente.
         </p>
       )}
 
@@ -521,19 +690,33 @@ export function TokenPopover({
       {/* Interação rápida do Jogador */}
       {!isGm && !isMyCharacterToken && token && (
         <div className="space-y-1.5">
-          {showInteractionInput ? (
+          {token.hotspot_config?.enabled && !showInteractionInput ? (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() =>
+                void handleRequestInteraction(token.hotspot_config.label || 'Investigar hotspot')
+              }
+              className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-sky-500/45 bg-sky-500/15 px-2.5 py-1.5 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+            >
+              <Compass className="h-3.5 w-3.5" />
+              {token.hotspot_config.label || 'Investigar Hotspot'}
+            </button>
+          ) : showInteractionInput ? (
             <div className="flex gap-1.5">
               <input
                 type="text"
                 value={interactionMsg}
                 onChange={(e) => setInteractionMsg(e.target.value)}
-                placeholder="Ex.: Investigar de perto..."
+                placeholder="Nota opcional (ou fale na call)..."
                 className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 outline-none focus:border-amber-400"
               />
               <button
                 type="button"
-                disabled={!interactionMsg.trim() || busy !== null}
-                onClick={() => void handleRequestInteraction()}
+                disabled={busy !== null}
+                onClick={() =>
+                  void handleRequestInteraction(interactionMsg.trim() || 'Interagir / investigar')
+                }
                 className="rounded-lg bg-amber-400 px-2.5 py-1 text-xs font-bold text-zinc-950 disabled:opacity-40"
               >
                 <Send className="h-3.5 w-3.5" />
@@ -546,9 +729,7 @@ export function TokenPopover({
               className="inline-flex w-full items-center justify-center gap-1.5 rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition hover:border-amber-400 hover:text-amber-300"
             >
               <MessageSquare className="h-3.5 w-3.5" />
-              {token.hotspot_config?.enabled && token.hotspot_config.label
-                ? token.hotspot_config.label
-                : 'Quero Interagir / Investigar'}
+              Sinalizar Interação
             </button>
           )}
         </div>
@@ -648,6 +829,79 @@ export function TokenPopover({
                   </button>
                 ))}
               </div>
+            </div>
+          )}
+
+          {/* Hotspot Investigável (tokens de cena) */}
+          {token && entityType !== 'character' && !isMarker && (
+            <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase text-sky-300">
+                  <Compass className="h-3 w-3" />
+                  Hotspot: {token.hotspot_config?.enabled ? 'ATIVO' : 'OFF'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHsLabel(token.hotspot_config?.label ?? 'Investigar a fundo');
+                    setHsStat(token.hotspot_config?.stat ?? 'Mente');
+                    setHsMod(Number(token.hotspot_config?.modifier ?? 0));
+                    setHotspotEditorOpen((v) => !v);
+                  }}
+                  className="text-[10px] font-semibold text-amber-300 hover:underline"
+                >
+                  {hotspotEditorOpen ? 'Fechar' : 'Configurar'}
+                </button>
+              </div>
+              {hotspotEditorOpen && (
+                <div className="space-y-1.5 pt-1">
+                  <input
+                    type="text"
+                    value={hsLabel}
+                    onChange={(e) => setHsLabel(e.target.value)}
+                    placeholder="Ação (ex.: Examinar fechadura)"
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-xs text-zinc-100"
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <input
+                      type="text"
+                      value={hsStat}
+                      onChange={(e) => setHsStat(e.target.value)}
+                      placeholder="Status (ex.: Mente)"
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-100"
+                    />
+                    <input
+                      type="number"
+                      min={-4}
+                      max={4}
+                      value={hsMod}
+                      onChange={(e) => setHsMod(Number(e.target.value))}
+                      placeholder="Mod. d6"
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-[11px] text-zinc-100"
+                    />
+                  </div>
+                  <div className="flex gap-1.5">
+                    {token.hotspot_config?.enabled && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handleSaveHotspot(false)}
+                        className="rounded-lg border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-[10px] font-bold text-red-200"
+                      >
+                        Desativar
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void handleSaveHotspot(true)}
+                      className="flex-1 rounded-lg bg-sky-400 py-1 text-[11px] font-bold text-zinc-950 disabled:opacity-40"
+                    >
+                      Salvar Hotspot
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 

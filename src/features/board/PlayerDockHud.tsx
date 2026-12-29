@@ -21,15 +21,19 @@ import type {
   SceneToken,
   SceneTokenV2,
   SecretPreparation,
+  ZoneKey,
 } from '../../types';
 import { api, type SessionCreds } from '../../lib/supabase';
 import { getHealthLabel, getHealthLabelPt, getWoundPenalty } from '../../lib/rules/wounds';
+import { getInitialProjectedStandPos } from '../../lib/rules/zones';
 
 interface PlayerDockHudProps {
   creds: SessionCreds;
   character: Character | null;
   myToken: SceneToken | null;
   myTokenV2: SceneTokenV2 | null;
+  sceneWidthMeters: number;
+  sceneAspectRatio: number;
   standMoveArmed: boolean;
   rulesConfig: RoomRulesConfig;
   conditions: Condition[];
@@ -47,6 +51,8 @@ export function PlayerDockHud({
   character,
   myToken,
   myTokenV2,
+  sceneWidthMeters,
+  sceneAspectRatio,
   standMoveArmed,
   rulesConfig,
   conditions,
@@ -88,14 +94,24 @@ export function PlayerDockHud({
   const activePreps = myPreps.filter((p) => p.status === 'active');
 
   async function handleStandState(summoned: boolean, projected: boolean) {
-    if (busy || !myToken) return;
+    if (busy || !myToken || !character) return;
     setBusy('stand');
     try {
+      const maxZone = (character.core_data.max_zone || 'colado') as ZoneKey;
+      const pos = projected
+        ? getInitialProjectedStandPos(
+            { x_pct: Number(myToken.x_pct), y_pct: Number(myToken.y_pct) },
+            maxZone,
+            sceneWidthMeters,
+            sceneAspectRatio,
+          )
+        : { x_pct: Number(myToken.x_pct), y_pct: Number(myToken.y_pct) };
+
       await api.playerMoveOwnStand(creds, {
         summoned,
         projected,
-        standXPct: projected ? Math.min(95, Number(myToken.x_pct) + 5) : Number(myToken.x_pct),
-        standYPct: projected ? Math.max(5, Number(myToken.y_pct) - 4) : Number(myToken.y_pct),
+        standXPct: pos.x_pct,
+        standYPct: pos.y_pct,
       });
       await onRefresh();
     } catch (err) {
@@ -124,12 +140,12 @@ export function PlayerDockHud({
   }
 
   async function handleConfirmKakugo() {
-    if (!kakugoModalMode || !kakugoReason.trim() || busy) return;
+    if (!kakugoModalMode || busy) return;
     setBusy('kakugo');
     try {
       await api.playerSpendKakugoV2(creds, {
         mode: kakugoModalMode,
-        reason: kakugoReason.trim(),
+        reason: kakugoReason.trim() || 'Narrado em call',
       });
       setKakugoModalMode(null);
       setKakugoReason('');
@@ -537,12 +553,12 @@ export function PlayerDockHud({
             </p>
 
             <label className="block space-y-1 text-xs font-semibold text-zinc-200">
-              Motivo / Como isso vira a cena (obrigatório)
+              Nota opcional (ou apenas narre na call)
               <textarea
-                rows={3}
+                rows={2}
                 value={kakugoReason}
                 onChange={(e) => setKakugoReason(e.target.value)}
-                placeholder="Ex.: Eu me recuso a deixar meus amigos caírem aqui!"
+                placeholder="Opcional — deixe vazio se já narrou em voz na call..."
                 className="w-full rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-purple-400"
               />
             </label>
@@ -557,7 +573,7 @@ export function PlayerDockHud({
               </button>
               <button
                 type="button"
-                disabled={!kakugoReason.trim() || busy !== null}
+                disabled={busy !== null}
                 onClick={() => void handleConfirmKakugo()}
                 className="inline-flex items-center gap-1.5 rounded-xl bg-purple-500 px-4 py-2 text-xs font-bold text-white hover:bg-purple-400 disabled:opacity-40"
               >

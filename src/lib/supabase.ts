@@ -1082,4 +1082,22 @@ export const api = {
       p_roll_id: params.rollId ?? null,
     });
   },
+
+  gmClearHistory(
+    creds: SessionCreds,
+    scope: 'rolls' | 'clues' | 'resolved_prompts' | 'audit' | 'all' = 'rolls',
+    opts?: { rollId?: string | null; promptId?: string | null },
+  ): Promise<{
+    deleted_rolls: number;
+    deleted_prompts: number;
+    deleted_audit: number;
+  }> {
+    return callRpc('gm_clear_history', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_scope: scope,
+      p_roll_id: opts?.rollId ?? null,
+      p_prompt_id: opts?.promptId ?? null,
+    });
+  },
 };

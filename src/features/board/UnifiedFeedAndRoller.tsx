@@ -10,19 +10,25 @@ import {
   Gavel,
   HeartPulse,
   Loader2,
+  Lock,
   MessageSquare,
   Scale,
+  Send,
   Share2,
   Sparkles,
   Tag,
+  Trash2,
   Unlock,
-  Lock,
+  UserCheck,
+  X,
 } from 'lucide-react';
 import type {
   Character,
   ComboState,
+  EntityTemplate,
   NarrativeTag,
   ParticipantMe,
+  ParticipantPublic,
   Prompt,
   RankValue,
   RollLog,
@@ -51,7 +57,9 @@ interface UnifiedFeedAndRollerProps {
   comboState: ComboState;
   myCharacter: Character | null;
   allCharacters: Character[];
+  participants: ParticipantPublic[];
   tokens: SceneToken[];
+  templates: EntityTemplate[];
   narrativeTags: NarrativeTag[];
   rollLogs: RollLog[];
   secretRolls: RollLog[];
@@ -64,6 +72,12 @@ interface UnifiedFeedAndRollerProps {
 
 type FeedFilter = 'all' | 'rolls' | 'clues' | 'secrets';
 type RollMode = 'normal' | 'advantage' | 'disadvantage' | 'force_lowest';
+
+interface StatOption {
+  key: string;
+  label: string;
+  dice: number;
+}
 
 const SIX_COMPLICATIONS: ReadonlyArray<string> = [
   'Dano ou custo físico',
@@ -85,6 +99,49 @@ const INTENT_LABELS: Record<string, string> = {
   free: 'Ação Livre',
 };
 
+const STAND_STAT_LABELS: ReadonlyArray<readonly [string, string]> = [
+  ['poder', 'Poder'],
+  ['velocidade', 'Velocidade'],
+  ['alcance', 'Alcance'],
+  ['durabilidade', 'Durabilidade'],
+  ['precisao', 'Precisão'],
+  ['potencial', 'Potencial'],
+];
+
+function buildCharacterStats(ch: Character): StatOption[] {
+  const list: StatOption[] = [];
+  const h = ch.core_data.human_stats;
+  list.push(
+    { key: 'Físico', label: `Físico (${h.fisico}d)`, dice: h.fisico },
+    { key: 'Mente', label: `Mente (${h.mente}d)`, dice: h.mente },
+    { key: 'Presença', label: `Presença (${h.presenca}d)`, dice: h.presenca },
+  );
+  const s = ch.core_data.stats as Record<string, string | undefined>;
+  for (const [k, label] of STAND_STAT_LABELS) {
+    const rk = s[k];
+    const d = rankToDice(rk);
+    if (d !== null) {
+      list.push({ key: label, label: `${label} ${rk} (${d}d)`, dice: d });
+    }
+  }
+  return list;
+}
+
+function buildRecordStats(stats: Record<string, unknown> | null | undefined): StatOption[] {
+  if (!stats) return [];
+  const list: StatOption[] = [];
+  for (const [k, label] of STAND_STAT_LABELS) {
+    const raw = stats[k];
+    if (typeof raw === 'string') {
+      const d = rankToDice(raw);
+      if (d !== null) {
+        list.push({ key: label, label: `${label} ${raw} (${d}d)`, dice: d });
+      }
+    }
+  }
+  return list;
+}
+
 export function UnifiedFeedAndRoller({
   creds,
   me,
@@ -95,7 +152,9 @@ export function UnifiedFeedAndRoller({
   comboState,
   myCharacter,
   allCharacters,
+  participants,
   tokens,
+  templates,
   narrativeTags,
   rollLogs,
   secretRolls,
@@ -105,6 +164,10 @@ export function UnifiedFeedAndRoller({
   onRefresh,
   onError,
 }: UnifiedFeedAndRollerProps) {
+  // === Quem rola (controle central do Mestre) ===
+  // "gm_self" | "player:<participant_id>" | "token:<token_id>" | "tpl:<template_id>"
+  const [gmRollerRef, setGmRollerRef] = useState<string>('gm_self');
+
   // === Bandeja de Dados Flexível ===
   const [label, setLabel] = useState('');
   const [statKey, setStatKey] = useState<string>('manual');
@@ -115,73 +178,106 @@ export function UnifiedFeedAndRoller({
   const [includeWoundPenalty, setIncludeWoundPenalty] = useState<boolean>(false);
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [useCombo, setUseCombo] = useState<boolean>(false);
-  const [isSecretGmRoll, setIsSecretGmRoll] = useState<boolean>(false);
+  const [isSecretRoll, setIsSecretRoll] = useState<boolean>(false);
+  const [requestSentMsg, setRequestSentMsg] = useState<string | null>(null);
 
   // Assistente opcional de comparação de Ranks
   const [showRankHelper, setShowRankHelper] = useState(false);
   const [actorRank, setActorRank] = useState<RankValue>('C');
   const [oppRank, setOppRank] = useState<RankValue>('C');
 
-  // Feed e Modais/Popovers inline
+  // Feed e Arbitragem
   const [filter, setFilter] = useState<FeedFilter>('all');
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [clearMenuOpen, setClearMenuOpen] = useState(false);
 
-  // Kakugo upgrade no card
+  // Kakugo upgrade no card (motivo opcional — pode narrar em call)
   const [kakugoRollId, setKakugoRollId] = useState<string | null>(null);
   const [kakugoReason, setKakugoReason] = useState('');
 
   // Arbitragem GM no card
   const [adjudicatingRollId, setAdjudicatingRollId] = useState<string | null>(null);
   const [adjNote, setAdjNote] = useState('');
-  const [adjTargetRef, setAdjTargetRef] = useState(''); // "character:<id>" ou "token:<id>"
+  const [adjTargetRef, setAdjTargetRef] = useState('');
   const [adjTagLabel, setAdjTagLabel] = useState('');
   const [adjTagMod, setAdjTagMod] = useState('');
 
-  const statChoices = useMemo(() => {
-    const list: Array<{ key: string; label: string; dice: number }> = [
-      { key: 'manual', label: 'Livre (manual)', dice: manualBase },
-    ];
-    if (myCharacter) {
-      const h = myCharacter.core_data.human_stats;
-      list.push(
-        { key: 'Físico', label: `Físico (${h.fisico}d)`, dice: h.fisico },
-        { key: 'Mente', label: `Mente (${h.mente}d)`, dice: h.mente },
-        { key: 'Presença', label: `Presença (${h.presenca}d)`, dice: h.presenca },
-      );
-      const s = myCharacter.core_data.stats;
-      const entries: Array<[string, string | undefined]> = [
-        ['Poder', s.poder],
-        ['Velocidade', s.velocidade],
-        ['Alcance', s.alcance],
-        ['Durabilidade', s.durabilidade],
-        ['Precisão', s.precisao],
-        ['Potencial', s.potencial],
-      ];
-      for (const [k, rank] of entries) {
-        const d = rankToDice(rank);
-        if (d !== null) list.push({ key: k, label: `${k} ${rank} (${d}d)`, dice: d });
+  const participantsById = useMemo(() => {
+    const map = new Map<string, ParticipantPublic>();
+    for (const p of participants) map.set(p.id, p);
+    return map;
+  }, [participants]);
+
+  // Alvo selecionado pelo Mestre na bandeja
+  const targetPlayerChar = useMemo<Character | null>(() => {
+    if (!isGm) return myCharacter;
+    if (!gmRollerRef.startsWith('player:')) return null;
+    const pid = gmRollerRef.slice('player:'.length);
+    return allCharacters.find((c) => c.participant_id === pid) ?? null;
+  }, [isGm, gmRollerRef, allCharacters, myCharacter]);
+
+  const targetSceneToken = useMemo<SceneToken | null>(() => {
+    if (!isGm || !gmRollerRef.startsWith('token:')) return null;
+    const tid = gmRollerRef.slice('token:'.length);
+    return tokens.find((t) => t.id === tid) ?? null;
+  }, [isGm, gmRollerRef, tokens]);
+
+  const targetTemplate = useMemo<EntityTemplate | null>(() => {
+    if (!isGm || !gmRollerRef.startsWith('tpl:')) return null;
+    const id = gmRollerRef.slice('tpl:'.length);
+    return templates.find((t) => t.id === id) ?? null;
+  }, [isGm, gmRollerRef, templates]);
+
+  const isRequestingPlayerRoll = isGm && gmRollerRef.startsWith('player:');
+  const targetParticipantId = isRequestingPlayerRoll ? gmRollerRef.slice('player:'.length) : null;
+  const targetParticipant = targetParticipantId
+    ? participantsById.get(targetParticipantId) ?? null
+    : null;
+
+  // Opções de status dinâmicas conforme quem vai rolar (Jogador, Token, Template ou Manual)
+  const statChoices = useMemo<StatOption[]>(() => {
+    const list: StatOption[] = [{ key: 'manual', label: 'Manual (escolher dados)', dice: manualBase }];
+    if (isGm) {
+      if (targetPlayerChar) {
+        list.push(...buildCharacterStats(targetPlayerChar));
+      } else if (targetSceneToken) {
+        list.push(...buildRecordStats(targetSceneToken.stats));
+      } else if (targetTemplate) {
+        list.push(...buildRecordStats(targetTemplate.stats as Record<string, unknown>));
+      } else if (myCharacter) {
+        list.push(...buildCharacterStats(myCharacter));
       }
+    } else if (myCharacter) {
+      list.push(...buildCharacterStats(myCharacter));
     }
     return list;
-  }, [myCharacter, manualBase]);
+  }, [isGm, targetPlayerChar, targetSceneToken, targetTemplate, myCharacter, manualBase]);
 
-  const myWoundPenalty = myCharacter ? getWoundPenalty(myCharacter.wounds) : 0;
-
-  // Tags relevantes com dice_mod opcional (sempre opt-in!)
-  const applicableModTags = useMemo(
-    () =>
-      narrativeTags.filter(
-        (t) =>
-          t.dice_mod !== null &&
-          t.dice_mod !== 0 &&
-          (t.target_kind === 'scene' ||
-            (myCharacter && t.target_kind === 'character' && t.target_id === myCharacter.id)),
-      ),
-    [narrativeTags, myCharacter],
-  );
-
+  // Se o statKey atual não existir no novo alvo, volta para manual
   const selectedStat = statChoices.find((s) => s.key === statKey) ?? statChoices[0];
-  const baseDice = statKey === 'manual' ? manualBase : selectedStat.dice;
+  const effectiveStatKey = selectedStat.key;
+
+  const activeWoundPenalty = useMemo(() => {
+    const ch = isGm ? targetPlayerChar : myCharacter;
+    if (ch) return getWoundPenalty(ch.wounds);
+    if (targetSceneToken?.current_wounds) return getWoundPenalty(targetSceneToken.current_wounds);
+    return 0;
+  }, [isGm, targetPlayerChar, myCharacter, targetSceneToken]);
+
+  const applicableModTags = useMemo(() => {
+    const charId = isGm ? targetPlayerChar?.id : myCharacter?.id;
+    const tokId = targetSceneToken?.id;
+    return narrativeTags.filter(
+      (t) =>
+        t.dice_mod !== null &&
+        t.dice_mod !== 0 &&
+        (t.target_kind === 'scene' ||
+          (charId && t.target_kind === 'character' && t.target_id === charId) ||
+          (tokId && t.target_kind === 'token' && t.target_id === tokId)),
+    );
+  }, [narrativeTags, isGm, targetPlayerChar, myCharacter, targetSceneToken]);
+
+  const baseDice = effectiveStatKey === 'manual' ? manualBase : selectedStat.dice;
 
   const modeModifier =
     rollMode === 'advantage'
@@ -194,10 +290,9 @@ export function UnifiedFeedAndRoller({
     .filter((t) => selectedTagIds.includes(t.id))
     .reduce((acc, t) => acc + Number(t.dice_mod ?? 0), 0);
 
-  const woundModifier = includeWoundPenalty ? myWoundPenalty : 0;
+  const woundModifier = includeWoundPenalty ? activeWoundPenalty : 0;
   const comboDice = useCombo && comboState.active ? comboState.bonus_dice : 0;
 
-  // Se o usuário escolheu "Forçar Piso (2d6 menor)", mandamos base=0, mod=0 para ativar is_lowest_mode no servidor
   const effectiveBase = rollMode === 'force_lowest' ? 0 : baseDice;
   const effectiveMod =
     rollMode === 'force_lowest' ? 0 : modeModifier + extraMod + tagsModifier + woundModifier;
@@ -213,7 +308,6 @@ export function UnifiedFeedAndRoller({
     [actorRank, oppRank, rulesConfig],
   );
 
-  // Mescla rollLogs + secretRolls (deduplicados por ID) ordenados por created_at DESC
   const mergedRolls = useMemo(() => {
     const map = new Map<string, RollLog>();
     for (const r of rollLogs) map.set(r.id, r);
@@ -223,13 +317,11 @@ export function UnifiedFeedAndRoller({
     );
   }, [rollLogs, secretRolls]);
 
-  // Pistas sussurradas visíveis
   const visibleClues = useMemo(
     () => prompts.filter((p) => p.kind === 'whisper_clue'),
     [prompts],
   );
 
-  // Respostas privadas recentes de ações secretas (aceitas/negadas)
   const resolvedSecretFeedback = useMemo(() => {
     const map = new Map<string, Prompt>();
     for (const p of [...prompts, ...secretPrompts]) {
@@ -245,7 +337,6 @@ export function UnifiedFeedAndRoller({
       .slice(0, 12);
   }, [prompts, secretPrompts]);
 
-  // Alvos disponíveis para arbitragem rápida de ferimento (personagens + NPCs/inimigos)
   const adjudicationTargets = useMemo(() => {
     const items: Array<{ value: string; label: string }> = [];
     for (const ch of allCharacters) {
@@ -265,7 +356,17 @@ export function UnifiedFeedAndRoller({
     return items;
   }, [allCharacters, tokens]);
 
-  const canRollHere = isGm || room.settings.free_roll_enabled || room.mode === 'modo_b';
+  const npcEnemyTokens = useMemo(
+    () => tokens.filter((t) => t.entity_type === 'enemy' || t.entity_type === 'npc'),
+    [tokens],
+  );
+
+  const npcEnemyTemplates = useMemo(
+    () => templates.filter((t) => t.kind === 'enemy' || t.kind === 'npc'),
+    [templates],
+  );
+
+  const canPlayerRollDirect = room.settings.free_roll_enabled;
 
   async function handleToggleFreeRoll() {
     if (!isGm || busyKey) return;
@@ -285,32 +386,92 @@ export function UnifiedFeedAndRoller({
     }
   }
 
-  async function handleRoll() {
-    if (busyKey || !canRollHere) return;
+  async function handleTriggerRollOrRequest(forceDirectGmRoll = false) {
+    if (busyKey) return;
+    setRequestSentMsg(null);
+
+    const modeTag =
+      rollMode === 'advantage'
+        ? `Vantagem +${modeAmount}d`
+        : rollMode === 'disadvantage'
+          ? `Desvantagem −${modeAmount}d`
+          : rollMode === 'force_lowest'
+            ? `Piso (${rulesConfig.min_lowest_dice}d6 menor)`
+            : 'Normal';
+
+    // Caso 1: Mestre envia pedido de rolagem fechada p/ o Jogador apenas clicar em Rolar
+    if (isRequestingPlayerRoll && targetParticipantId && !forceDirectGmRoll) {
+      setBusyKey('req_roll');
+      try {
+        const statDisplay =
+          effectiveStatKey === 'manual'
+            ? `${effectiveBase}d6 (Manual)`
+            : effectiveStatKey;
+
+        await api.gmCreatePrompt(creds, {
+          targetParticipantId,
+          kind: 'test_request',
+          payload: {
+            stat: statDisplay,
+            base_dice: effectiveBase,
+            modifier: effectiveMod,
+            reason: label.trim() || `${statDisplay} • ${modeTag}`,
+            is_secret: isSecretRoll,
+          },
+        });
+        setLabel('');
+        setRequestSentMsg(
+          `Rolagem enviada para ${targetPlayerChar?.core_data.char_name || targetParticipant?.nick || 'jogador'}!`,
+        );
+        await onRefresh();
+      } catch (err) {
+        onError(err instanceof Error ? err.message : 'Erro ao solicitar rolagem ao jogador.');
+      } finally {
+        setBusyKey(null);
+      }
+      return;
+    }
+
+    // Caso 2: Rolagem direta (Mestre por si/Jogador/NPC/Template, ou Jogador se Livre PCs estiver ON)
+    if (!isGm && !canPlayerRollDirect) return;
+
     setBusyKey('roll');
     try {
-      const modeTag =
-        rollMode === 'advantage'
-          ? `Vantagem +${modeAmount}d`
-          : rollMode === 'disadvantage'
-            ? `Desvantagem -${modeAmount}d`
-            : rollMode === 'force_lowest'
-              ? 'Piso forçado (2d6 menor)'
-              : 'Normal';
+      const entityPrefix = isRequestingPlayerRoll
+        ? `${targetDisplayName}: `
+        : targetSceneToken
+          ? `${targetSceneToken.label}: `
+          : targetTemplate
+            ? `${targetTemplate.name}: `
+            : '';
+      const autoLabel =
+        effectiveStatKey === 'manual'
+          ? `${entityPrefix}Rolagem ${modeTag}`
+          : `${entityPrefix}${effectiveStatKey} (${modeTag})`;
 
       await api.submitRoll(creds, {
-        label:
-          label.trim() ||
-          (statKey === 'manual' ? `Rolagem ${modeTag}` : `${statKey} (${modeTag})`),
-        statUsed: statKey === 'manual' ? null : statKey,
+        label: label.trim()
+          ? isRequestingPlayerRoll
+            ? `${targetDisplayName} — ${label.trim()}`
+            : label.trim()
+          : autoLabel,
+        statUsed: effectiveStatKey === 'manual' ? null : effectiveStatKey,
         baseDice: effectiveBase,
         modifier: effectiveMod,
         useCombo: rollMode === 'force_lowest' ? false : useCombo && comboState.active,
-        isSecret: isGm && isSecretGmRoll,
+        isSecret: isGm && isSecretRoll,
         context: {
           roll_mode: rollMode,
           mode_amount: rollMode === 'normal' ? 0 : modeAmount,
           wound_penalty_included: includeWoundPenalty,
+          ...(isRequestingPlayerRoll && targetParticipantId
+            ? {
+                on_behalf_of_participant_id: targetParticipantId,
+                on_behalf_of_name: targetDisplayName,
+              }
+            : {}),
+          ...(targetSceneToken ? { token_label: targetSceneToken.label } : {}),
+          ...(targetTemplate ? { template_name: targetTemplate.name } : {}),
         },
       });
       setLabel('');
@@ -324,12 +485,12 @@ export function UnifiedFeedAndRoller({
   }
 
   async function handleUpgradeRollKakugo(rollId: string) {
-    if (!kakugoReason.trim() || busyKey) return;
+    if (busyKey) return;
     setBusyKey(`kakugo_${rollId}`);
     try {
       await api.playerSpendKakugoV2(creds, {
         mode: 'upgrade_roll',
-        reason: kakugoReason.trim(),
+        reason: kakugoReason.trim() || 'Narrado em call',
         rollId,
       });
       setKakugoRollId(null);
@@ -403,6 +564,28 @@ export function UnifiedFeedAndRoller({
     }
   }
 
+  async function handleClearHistory(
+    scope: 'rolls' | 'clues' | 'resolved_prompts' | 'audit' | 'all',
+    opts?: { rollId?: string; promptId?: string },
+  ) {
+    if (!isGm || busyKey) return;
+    setBusyKey(`clear_${scope}_${opts?.rollId ?? opts?.promptId ?? 'all'}`);
+    try {
+      await api.gmClearHistory(creds, scope, opts);
+      setClearMenuOpen(false);
+      await onRefresh();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao limpar histórico.';
+      onError(
+        msg.includes('gm_clear_history') || msg.includes('function')
+          ? 'Rode a função SQL public.gm_clear_history no Supabase para habilitar a limpeza de históricos.'
+          : msg,
+      );
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
   const filteredRolls = mergedRolls.filter((r) => {
     if (filter === 'clues') return false;
     if (filter === 'secrets') {
@@ -411,344 +594,535 @@ export function UnifiedFeedAndRoller({
     return true;
   });
 
+  const targetDisplayName = targetPlayerChar
+    ? targetPlayerChar.core_data.char_name || targetParticipant?.nick || 'Jogador'
+    : targetSceneToken
+      ? targetSceneToken.label
+      : targetTemplate
+        ? targetTemplate.name
+        : 'Mestre';
+
   return (
     <div className="space-y-3">
-      {/* === BANDEJA DE DADOS FLEXÍVEL === */}
+      {/* === BANDEJA DE DADOS (Controlada pelo Mestre ou Livre quando liberada) === */}
       <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/85 p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="flex items-center gap-1.5 text-xs font-black uppercase tracking-wide text-amber-300">
             <Dices className="h-4 w-4" />
-            Bandeja d6 Flexível
+            {isGm ? 'Controle de Dados (Mestre)' : 'Dados d6'}
           </h3>
 
           <div className="flex flex-wrap items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => setShowRankHelper((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition ${
-                showRankHelper
-                  ? 'border-sky-400 bg-sky-500/15 text-sky-200'
-                  : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
-              }`}
-              title="Assistente opcional para comparar dois Ranks (nunca obrigatório)"
-            >
-              <Scale className="h-3 w-3" />
-              Comparar Ranks
-            </button>
-
             {isGm && (
-              <button
-                type="button"
-                disabled={busyKey !== null}
-                onClick={() => void handleToggleFreeRoll()}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold transition ${
-                  room.settings.free_roll_enabled
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
-                    : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500'
-                }`}
-                title="Permite ou bloqueia rolagens livres dos jogadores fora do combate"
-              >
-                {room.settings.free_roll_enabled ? (
-                  <Unlock className="h-3 w-3" />
-                ) : (
-                  <Lock className="h-3 w-3" />
-                )}
-                Rolagem Livre: {room.settings.free_roll_enabled ? 'ON' : 'OFF'}
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowRankHelper((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-semibold transition ${
+                    showRankHelper
+                      ? 'border-sky-400 bg-sky-500/15 text-sky-200'
+                      : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:text-zinc-200'
+                  }`}
+                  title="Assistente opcional para comparar dois Ranks"
+                >
+                  <Scale className="h-3 w-3" />
+                  Ranks
+                </button>
+
+                <button
+                  type="button"
+                  disabled={busyKey !== null}
+                  onClick={() => void handleToggleFreeRoll()}
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[10px] font-bold transition ${
+                    room.settings.free_roll_enabled
+                      ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-200'
+                      : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500'
+                  }`}
+                  title="Quando OFF, os jogadores não customizam dados: o Mestre rola ou dispara pedidos prontos"
+                >
+                  {room.settings.free_roll_enabled ? (
+                    <Unlock className="h-3 w-3" />
+                  ) : (
+                    <Lock className="h-3 w-3" />
+                  )}
+                  Livre PCs: {room.settings.free_roll_enabled ? 'ON' : 'OFF'}
+                </button>
+              </>
             )}
           </div>
         </div>
 
-        {/* Assistente opcional de comparação de Ranks */}
-        {showRankHelper && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/5 p-2.5 text-[11px]">
-            <span className="font-semibold text-sky-200">Seu Rank:</span>
-            <select
-              value={actorRank}
-              onChange={(e) => setActorRank(e.target.value as RankValue)}
-              className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
-            >
-              {ALL_RANKS.map((rk) => (
-                <option key={rk} value={rk}>
-                  {rk}
-                </option>
-              ))}
-            </select>
-            <span className="font-semibold text-sky-200">vs Oponente:</span>
-            <select
-              value={oppRank}
-              onChange={(e) => setOppRank(e.target.value as RankValue)}
-              className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
-            >
-              {ALL_RANKS.map((rk) => (
-                <option key={rk} value={rk}>
-                  {rk}
-                </option>
-              ))}
-            </select>
-            <span className="text-zinc-300">{rankComparison.reason}</span>
-            {rankComparison.comparable && rankComparison.modifier !== 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  if (rankComparison.modifier > 0) {
-                    setRollMode('advantage');
-                    setModeAmount(rankComparison.modifier);
-                  } else {
-                    setRollMode('disadvantage');
-                    setModeAmount(Math.abs(rankComparison.modifier));
-                  }
-                }}
-                className="ml-auto rounded-lg bg-sky-400 px-2 py-0.5 text-[10px] font-bold text-zinc-950 hover:bg-sky-300"
-              >
-                Aplicar {rankComparison.modifier > 0 ? `+${rankComparison.modifier}d` : `${rankComparison.modifier}d`}
-              </button>
-            )}
+        {/* Se for Jogador e Rolagem Livre estiver OFF: aviso limpo (inclusive no Combate!) */}
+        {!isGm && !canPlayerRollDirect ? (
+          <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-3 text-center text-xs text-zinc-400">
+            O <strong className="text-amber-300">Mestre</strong> controla e customiza as rolagens
+            (inclusive no Combate). Fale sua ação na call e use{' '}
+            <strong className="text-zinc-200">Pedir Rolagem</strong> abaixo do mapa, ou aguarde o
+            Mestre disparar os dados.
           </div>
-        )}
-
-        {/* Linha 1: Rótulo + Atributo/Base */}
-        <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
-          <input
-            type="text"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            placeholder="Rótulo opcional (ex.: Esquivar do carro, Investigar fechadura...)"
-            className="rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-amber-400"
-          />
-
-          <div className="flex items-center gap-1.5">
-            <select
-              aria-label="Atributo ou base manual"
-              value={statKey}
-              onChange={(e) => setStatKey(e.target.value)}
-              className="rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 outline-none focus:border-amber-400"
-            >
-              {statChoices.map((sc) => (
-                <option key={sc.key} value={sc.key}>
-                  {sc.label}
-                </option>
-              ))}
-            </select>
-
-            {statKey === 'manual' && (
-              <div className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setManualBase((n) => Math.max(0, n - 1))}
-                  className="px-1 font-bold text-zinc-400 hover:text-amber-300"
+        ) : (
+          <>
+            {/* Seletor de QUEM ROLA (Mestre escolhe Jogador, Inimigo/NPC da cena, Template ou Eu mesmo) */}
+            {isGm && (
+              <div className="space-y-1.5 rounded-xl border border-amber-500/25 bg-zinc-950/80 p-2.5 text-xs">
+                <label className="flex items-center gap-1.5 text-[10px] font-bold uppercase text-amber-300">
+                  <UserCheck className="h-3.5 w-3.5" />
+                  Quem vai rolar? (Mestre escolhe)
+                </label>
+                <select
+                  value={gmRollerRef}
+                  onChange={(e) => {
+                    setGmRollerRef(e.target.value);
+                    setStatKey('manual');
+                    setIncludeWoundPenalty(false);
+                    setRequestSentMsg(null);
+                  }}
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 outline-none focus:border-amber-400"
                 >
-                  −
-                </button>
-                <span className="font-mono font-bold text-amber-300">{manualBase}d</span>
-                <button
-                  type="button"
-                  onClick={() => setManualBase((n) => Math.min(rulesConfig.max_dice, n + 1))}
-                  className="px-1 font-bold text-zinc-400 hover:text-amber-300"
-                >
-                  +
-                </button>
+                  <option value="gm_self">Eu (Mestre — rolagem direta)</option>
+                  {allCharacters.length > 0 && (
+                    <optgroup label="Jogadores (dispara botão de rolar na tela deles)">
+                      {allCharacters.map((ch) => {
+                        const p = participantsById.get(ch.participant_id);
+                        return (
+                          <option key={ch.id} value={`player:${ch.participant_id}`}>
+                            Jogador: {ch.core_data.char_name || p?.nick || 'PC'}
+                            {p ? ` (${p.nick})` : ''}
+                          </option>
+                        );
+                      })}
+                    </optgroup>
+                  )}
+                  {npcEnemyTokens.length > 0 && (
+                    <optgroup label="NPCs / Inimigos na Cena (Mestre rola com status)">
+                      {npcEnemyTokens.map((tok) => (
+                        <option key={tok.id} value={`token:${tok.id}`}>
+                          Cena: {tok.label}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                  {npcEnemyTemplates.length > 0 && (
+                    <optgroup label="Templates do Estúdio (Mestre rola com status)">
+                      {npcEnemyTemplates.map((tpl) => (
+                        <option key={tpl.id} value={`tpl:${tpl.id}`}>
+                          Template: {tpl.name}
+                        </option>
+                      ))}
+                    </optgroup>
+                  )}
+                </select>
               </div>
             )}
-          </div>
-        </div>
 
-        {/* Linha 2: Modo Livre (Normal / Vantagem +Nd / Desvantagem -Nd / Forçar 2d6 menor) */}
-        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/75 p-2 text-[11px]">
-          <div className="inline-flex flex-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
-            {(
-              [
-                ['normal', 'Normal'],
-                ['advantage', 'Vantagem (+d)'],
-                ['disadvantage', 'Desvantagem (−d)'],
-                ['force_lowest', `Forçar ${rulesConfig.min_lowest_dice}d6 menor`],
-              ] as const
-            ).map(([m, lbl]) => (
-              <button
-                key={m}
-                type="button"
-                onClick={() => setRollMode(m)}
-                className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${
-                  rollMode === m
-                    ? m === 'advantage'
-                      ? 'bg-emerald-400 text-zinc-950'
-                      : m === 'disadvantage' || m === 'force_lowest'
-                        ? 'bg-red-400 text-zinc-950'
-                        : 'bg-amber-400 text-zinc-950'
-                    : 'text-zinc-400 hover:text-zinc-100'
-                }`}
+            {/* Assistente opcional de comparação de Ranks */}
+            {showRankHelper && (
+              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-sky-500/30 bg-sky-500/5 p-2.5 text-[11px]">
+                <span className="font-semibold text-sky-200">Rank:</span>
+                <select
+                  value={actorRank}
+                  onChange={(e) => setActorRank(e.target.value as RankValue)}
+                  className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
+                >
+                  {ALL_RANKS.map((rk) => (
+                    <option key={rk} value={rk}>
+                      {rk}
+                    </option>
+                  ))}
+                </select>
+                <span className="font-semibold text-sky-200">vs:</span>
+                <select
+                  value={oppRank}
+                  onChange={(e) => setOppRank(e.target.value as RankValue)}
+                  className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
+                >
+                  {ALL_RANKS.map((rk) => (
+                    <option key={rk} value={rk}>
+                      {rk}
+                    </option>
+                  ))}
+                </select>
+                <span className="text-zinc-300">{rankComparison.reason}</span>
+                {rankComparison.comparable && rankComparison.modifier !== 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (rankComparison.modifier > 0) {
+                        setRollMode('advantage');
+                        setModeAmount(rankComparison.modifier);
+                      } else {
+                        setRollMode('disadvantage');
+                        setModeAmount(Math.abs(rankComparison.modifier));
+                      }
+                    }}
+                    className="ml-auto rounded-lg bg-sky-400 px-2 py-0.5 text-[10px] font-bold text-zinc-950"
+                  >
+                    Usar {rankComparison.modifier > 0 ? `+${rankComparison.modifier}d` : `${rankComparison.modifier}d`}
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Status / Template ou Base Manual */}
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Template de status ou base manual"
+                value={effectiveStatKey}
+                onChange={(e) => setStatKey(e.target.value)}
+                className="min-w-0 flex-1 rounded-xl border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 outline-none focus:border-amber-400"
               >
-                {lbl}
-              </button>
-            ))}
-          </div>
+                {statChoices.map((sc) => (
+                  <option key={sc.key} value={sc.key}>
+                    {sc.label}
+                  </option>
+                ))}
+              </select>
 
-          {(rollMode === 'advantage' || rollMode === 'disadvantage') && (
-            <div className="flex items-center gap-1">
-              {[1, 2, 3, 4].map((n) => (
+              {effectiveStatKey === 'manual' && (
+                <div className="inline-flex items-center gap-1 rounded-xl border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs">
+                  <span className="text-[10px] text-zinc-400">Base:</span>
+                  <button
+                    type="button"
+                    onClick={() => setManualBase((n) => Math.max(0, n - 1))}
+                    className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  >
+                    −
+                  </button>
+                  <span className="font-mono font-bold text-amber-300">{manualBase}d</span>
+                  <button
+                    type="button"
+                    onClick={() => setManualBase((n) => Math.min(rulesConfig.max_dice, n + 1))}
+                    className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Modo Livre (Normal / Vantagem +Nd / Desvantagem −Nd / Piso 2d6 menor) */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/75 p-2 text-[11px]">
+              <div className="inline-flex flex-wrap rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+                {(
+                  [
+                    ['normal', 'Normal'],
+                    ['advantage', 'Vantagem'],
+                    ['disadvantage', 'Desvantagem'],
+                    ['force_lowest', `${rulesConfig.min_lowest_dice}d6 menor`],
+                  ] as const
+                ).map(([m, lbl]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setRollMode(m)}
+                    className={`rounded-md px-2 py-1 text-[11px] font-bold transition ${
+                      rollMode === m
+                        ? m === 'advantage'
+                          ? 'bg-emerald-400 text-zinc-950'
+                          : m === 'disadvantage' || m === 'force_lowest'
+                            ? 'bg-red-400 text-zinc-950'
+                            : 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              {(rollMode === 'advantage' || rollMode === 'disadvantage') && (
+                <div className="flex items-center gap-1">
+                  {[1, 2, 3, 4].map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      onClick={() => setModeAmount(n)}
+                      className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-bold transition ${
+                        modeAmount === n
+                          ? rollMode === 'advantage'
+                            ? 'bg-emerald-500 text-zinc-950'
+                            : 'bg-red-500 text-zinc-950'
+                          : 'border border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500'
+                      }`}
+                    >
+                      {rollMode === 'advantage' ? `+${n}d` : `−${n}d`}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {rollMode !== 'force_lowest' && (
+                <div className="ml-auto inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-0.5">
+                  <span className="text-[10px] text-zinc-400">Extra:</span>
+                  <button
+                    type="button"
+                    onClick={() => setExtraMod((v) => Math.max(-6, v - 1))}
+                    className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  >
+                    −
+                  </button>
+                  <span className="font-mono font-bold text-zinc-100">
+                    {extraMod > 0 ? `+${extraMod}d` : `${extraMod}d`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setExtraMod((v) => Math.min(6, v + 1))}
+                    className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {/* Nota curta OPCIONAL (falam em call, só preenche se quiser) */}
+            <input
+              type="text"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              placeholder="Nota curta opcional (pode deixar vazio e falar na call)..."
+              className="w-full rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-1.5 text-[11px] text-zinc-200 outline-none focus:border-amber-400"
+            />
+
+            {/* Modificadores opcionais (Ferimento / Tags / Combo / Secreto) + Botão Disparo */}
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              {activeWoundPenalty < 0 && (
                 <button
-                  key={n}
                   type="button"
-                  onClick={() => setModeAmount(n)}
-                  className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-bold transition ${
-                    modeAmount === n
-                      ? rollMode === 'advantage'
-                        ? 'bg-emerald-500 text-zinc-950'
-                        : 'bg-red-500 text-zinc-950'
-                      : 'border border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500'
+                  onClick={() => setIncludeWoundPenalty((v) => !v)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition ${
+                    includeWoundPenalty
+                      ? 'border-red-400 bg-red-500/20 text-red-200'
+                      : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500'
                   }`}
                 >
-                  {rollMode === 'advantage' ? `+${n}d` : `−${n}d`}
+                  <HeartPulse className="h-3 w-3" />
+                  Ferimento ({activeWoundPenalty}d) {includeWoundPenalty ? '✓' : ''}
                 </button>
-              ))}
-            </div>
-          )}
-
-          {/* Ajuste extra fino (livre para o Mestre/jogador combinar) */}
-          {rollMode !== 'force_lowest' && (
-            <div className="ml-auto inline-flex items-center gap-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-0.5">
-              <span className="text-[10px] text-zinc-400">Extra:</span>
-              <button
-                type="button"
-                onClick={() => setExtraMod((v) => Math.max(-6, v - 1))}
-                className="px-1 font-bold text-zinc-300 hover:text-amber-300"
-              >
-                −
-              </button>
-              <span className="font-mono font-bold text-zinc-100">
-                {extraMod > 0 ? `+${extraMod}d` : `${extraMod}d`}
-              </span>
-              <button
-                type="button"
-                onClick={() => setExtraMod((v) => Math.min(6, v + 1))}
-                className="px-1 font-bold text-zinc-300 hover:text-amber-300"
-              >
-                +
-              </button>
-            </div>
-          )}
-        </div>
-
-        {/* Linha 3: Sugestões opcionais (Ferimento / Tags / Combo / Só GM) + Botão Rolar */}
-        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-          {myWoundPenalty < 0 && (
-            <button
-              type="button"
-              onClick={() => setIncludeWoundPenalty((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-semibold transition ${
-                includeWoundPenalty
-                  ? 'border-red-400 bg-red-500/20 text-red-200'
-                  : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500'
-              }`}
-              title="Opcional: incluir ou ignorar penalidade de ferimento nesta rolagem"
-            >
-              <HeartPulse className="h-3 w-3" />
-              Ferimento ({myWoundPenalty}d) {includeWoundPenalty ? '✓' : ''}
-            </button>
-          )}
-
-          {applicableModTags.map((tag) => {
-            const active = selectedTagIds.includes(tag.id);
-            return (
-              <button
-                key={tag.id}
-                type="button"
-                onClick={() =>
-                  setSelectedTagIds((prev) =>
-                    prev.includes(tag.id) ? prev.filter((id) => id !== tag.id) : [...prev, tag.id],
-                  )
-                }
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold transition ${
-                  active
-                    ? 'border-purple-400 bg-purple-500/20 text-purple-200'
-                    : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500'
-                }`}
-              >
-                <Tag className="h-2.5 w-2.5" />
-                {tag.label} ({Number(tag.dice_mod) > 0 ? `+${tag.dice_mod}d` : `${tag.dice_mod}d`})
-              </button>
-            );
-          })}
-
-          {comboState.active && rollMode !== 'force_lowest' && (
-            <label className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-purple-500/40 bg-purple-500/15 px-2.5 py-0.5 font-semibold text-purple-200">
-              <input
-                type="checkbox"
-                checked={useCombo}
-                onChange={(e) => setUseCombo(e.target.checked)}
-                className="h-3 w-3 accent-purple-400"
-              />
-              Combo (+{comboState.bonus_dice}d)
-            </label>
-          )}
-
-          {isGm && (
-            <label className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 font-semibold text-sky-200">
-              <input
-                type="checkbox"
-                checked={isSecretGmRoll}
-                onChange={(e) => setIsSecretGmRoll(e.target.checked)}
-                className="h-3 w-3 accent-sky-400"
-              />
-              <EyeOff className="h-3 w-3" />
-              Rolagem Só GM
-            </label>
-          )}
-
-          <div className="ml-auto flex items-center gap-2">
-            <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-xs font-bold text-amber-300">
-              {poolPreview.isLowestMode
-                ? `${poolPreview.diceToRoll}d6 menor`
-                : `${poolPreview.diceToRoll}d6`}
-            </span>
-
-            <button
-              type="button"
-              disabled={!canRollHere || busyKey !== null}
-              onClick={() => void handleRoll()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-black text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
-            >
-              {busyKey === 'roll' ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Dices className="h-3.5 w-3.5" />
               )}
-              Rolar
-            </button>
-          </div>
-        </div>
+
+              {applicableModTags.map((tag) => {
+                const active = selectedTagIds.includes(tag.id);
+                return (
+                  <button
+                    key={tag.id}
+                    type="button"
+                    onClick={() =>
+                      setSelectedTagIds((prev) =>
+                        prev.includes(tag.id)
+                          ? prev.filter((id) => id !== tag.id)
+                          : [...prev, tag.id],
+                      )
+                    }
+                    className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold transition ${
+                      active
+                        ? 'border-purple-400 bg-purple-500/20 text-purple-200'
+                        : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500'
+                    }`}
+                  >
+                    <Tag className="h-2.5 w-2.5" />
+                    {tag.label} ({Number(tag.dice_mod) > 0 ? `+${tag.dice_mod}d` : `${tag.dice_mod}d`})
+                  </button>
+                );
+              })}
+
+              {comboState.active && rollMode !== 'force_lowest' && (
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-purple-500/40 bg-purple-500/15 px-2.5 py-0.5 font-semibold text-purple-200">
+                  <input
+                    type="checkbox"
+                    checked={useCombo}
+                    onChange={(e) => setUseCombo(e.target.checked)}
+                    className="h-3 w-3 accent-purple-400"
+                  />
+                  Combo (+{comboState.bonus_dice}d)
+                </label>
+              )}
+
+              {isGm && (
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 font-semibold text-sky-200">
+                  <input
+                    type="checkbox"
+                    checked={isSecretRoll}
+                    onChange={(e) => setIsSecretRoll(e.target.checked)}
+                    className="h-3 w-3 accent-sky-400"
+                  />
+                  <EyeOff className="h-3 w-3" />
+                  {isRequestingPlayerRoll ? 'Só GM / Cego' : 'Só GM'}
+                </label>
+              )}
+
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1 font-mono text-xs font-bold text-amber-300">
+                  {poolPreview.isLowestMode
+                    ? `${poolPreview.diceToRoll}d6 menor`
+                    : `${poolPreview.diceToRoll}d6`}
+                </span>
+
+                {isRequestingPlayerRoll ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleTriggerRollOrRequest(true)}
+                      className="inline-flex items-center gap-1 rounded-xl bg-amber-400 px-3 py-1.5 text-xs font-black text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
+                      title="Você (Mestre) roda agora para este jogador"
+                    >
+                      {busyKey === 'roll' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Dices className="h-3.5 w-3.5" />
+                      )}
+                      Rolar Agora
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleTriggerRollOrRequest(false)}
+                      className="inline-flex items-center gap-1 rounded-xl border border-sky-400/50 bg-sky-500/15 px-3 py-1.5 text-xs font-bold text-sky-200 transition hover:bg-sky-500/25 disabled:opacity-40"
+                      title="Envia estes dados prontos para o jogador apenas clicar em Rolar"
+                    >
+                      {busyKey === 'req_roll' ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      Mandar p/ {targetDisplayName}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyKey !== null}
+                    onClick={() => void handleTriggerRollOrRequest(true)}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-black text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
+                  >
+                    {busyKey === 'roll' ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Dices className="h-3.5 w-3.5" />
+                    )}
+                    Rolar
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {requestSentMsg && (
+              <p className="text-[11px] font-semibold text-emerald-300">{requestSentMsg}</p>
+            )}
+          </>
+        )}
       </section>
 
       {/* === FEED UNIFICADO === */}
       <section className="space-y-2.5 rounded-2xl border border-zinc-800 bg-zinc-900/75 p-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-2">
           <h3 className="text-xs font-black uppercase tracking-wide text-zinc-300">
-            Feed da Mesa
+            Histórico de Rolagens & Pistas
           </h3>
-          <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
-            {(
-              [
-                ['all', 'Tudo'],
-                ['rolls', `Dados (${mergedRolls.length})`],
-                ['clues', `Pistas (${visibleClues.length})`],
-                ['secrets', 'Segredos'],
-              ] as const
-            ).map(([k, lbl]) => (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5 text-[11px]">
+              {(
+                [
+                  ['all', 'Tudo'],
+                  ['rolls', `Dados (${mergedRolls.length})`],
+                  ['clues', `Pistas (${visibleClues.length})`],
+                  ['secrets', 'Segredos'],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setFilter(k)}
+                  className={`rounded-md px-2 py-0.5 font-semibold transition ${
+                    filter === k
+                      ? 'bg-zinc-800 text-amber-300'
+                      : 'text-zinc-400 hover:text-zinc-200'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
+
+            {isGm && (
               <button
-                key={k}
                 type="button"
-                onClick={() => setFilter(k)}
-                className={`rounded-md px-2 py-0.5 font-semibold transition ${
-                  filter === k
-                    ? 'bg-zinc-800 text-amber-300'
-                    : 'text-zinc-400 hover:text-zinc-200'
+                disabled={busyKey !== null}
+                onClick={() => setClearMenuOpen((v) => !v)}
+                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[10px] font-bold transition ${
+                  clearMenuOpen
+                    ? 'border-red-400 bg-red-500/20 text-red-200'
+                    : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-red-500/50 hover:text-red-300'
                 }`}
+                title="Apagar históricos mutáveis (dados, pistas, logs)"
               >
-                {lbl}
+                <Trash2 className="h-3 w-3" />
+                Limpar
               </button>
-            ))}
+            )}
           </div>
         </div>
+
+        {/* Painel rápido de limpeza de históricos (só GM) */}
+        {isGm && clearMenuOpen && (
+          <div className="space-y-2 rounded-xl border border-red-500/35 bg-red-500/5 p-2.5 text-[11px]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-bold text-red-200">
+                Apagar históricos (fichas, tokens, marcas e segredos ativos não são afetados)
+              </span>
+              <button
+                type="button"
+                onClick={() => setClearMenuOpen(false)}
+                className="text-zinc-400 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleClearHistory('rolls')}
+                className="rounded-lg border border-red-500/40 bg-zinc-950 px-2.5 py-1 text-[10px] font-bold text-red-200 hover:bg-red-500/20 disabled:opacity-40"
+              >
+                Apagar Rolagens ({mergedRolls.length})
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleClearHistory('clues')}
+                className="rounded-lg border border-red-500/40 bg-zinc-950 px-2.5 py-1 text-[10px] font-bold text-red-200 hover:bg-red-500/20 disabled:opacity-40"
+              >
+                Apagar Pistas ({visibleClues.length})
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleClearHistory('resolved_prompts')}
+                className="rounded-lg border border-red-500/40 bg-zinc-950 px-2.5 py-1 text-[10px] font-bold text-red-200 hover:bg-red-500/20 disabled:opacity-40"
+              >
+                Apagar Pedidos Encerrados
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleClearHistory('audit')}
+                className="rounded-lg border border-red-500/40 bg-zinc-950 px-2.5 py-1 text-[10px] font-bold text-red-200 hover:bg-red-500/20 disabled:opacity-40"
+              >
+                Apagar Logs/Undo
+              </button>
+              <button
+                type="button"
+                disabled={busyKey !== null}
+                onClick={() => void handleClearHistory('all')}
+                className="ml-auto rounded-lg bg-red-500 px-2.5 py-1 text-[10px] font-black text-white hover:bg-red-400 disabled:opacity-40"
+              >
+                Limpar Tudo
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Pistas Sussurradas */}
         {(filter === 'all' || filter === 'clues') && visibleClues.length > 0 && (
@@ -772,17 +1146,30 @@ export function UnifiedFeedAndRoller({
                       </p>
                       <p className="mt-0.5 text-zinc-200">{pl.text}</p>
                     </div>
-                    {!clue.is_shared && (isGm || clue.target_participant_id === me.id) && (
-                      <button
-                        type="button"
-                        disabled={busyKey !== null}
-                        onClick={() => void handleShareClue(clue.id)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/50 bg-zinc-950 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-400 hover:text-zinc-950"
-                      >
-                        <Share2 className="h-3 w-3" />
-                        Revelar à Mesa
-                      </button>
-                    )}
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!clue.is_shared && (isGm || clue.target_participant_id === me.id) && (
+                        <button
+                          type="button"
+                          disabled={busyKey !== null}
+                          onClick={() => void handleShareClue(clue.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-400/50 bg-zinc-950 px-2 py-1 text-[10px] font-bold text-amber-300 hover:bg-amber-400 hover:text-zinc-950"
+                        >
+                          <Share2 className="h-3 w-3" />
+                          Revelar à Mesa
+                        </button>
+                      )}
+                      {isGm && (
+                        <button
+                          type="button"
+                          disabled={busyKey !== null}
+                          onClick={() => void handleClearHistory('clues', { promptId: clue.id })}
+                          className="rounded-lg border border-zinc-800 bg-zinc-950 p-1 text-zinc-500 hover:border-red-500/50 hover:text-red-300"
+                          title="Apagar esta pista do histórico"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </article>
               );
@@ -790,7 +1177,7 @@ export function UnifiedFeedAndRoller({
           </div>
         )}
 
-        {/* Retornos privados recentes (Ações Secretas aceitas/negadas & Itens entregues) */}
+        {/* Retornos privados recentes */}
         {(filter === 'all' || filter === 'secrets') && resolvedSecretFeedback.length > 0 && (
           <div className="space-y-1.5">
             {resolvedSecretFeedback
@@ -879,7 +1266,18 @@ export function UnifiedFeedAndRoller({
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-bold text-zinc-100">{roll.actor_name}</span>
+                          <span className="font-bold text-zinc-100">
+                            {typeof roll.context?.on_behalf_of_name === 'string' &&
+                            roll.context.on_behalf_of_name
+                              ? roll.context.on_behalf_of_name
+                              : roll.actor_name}
+                          </span>
+                          {typeof roll.context?.on_behalf_of_name === 'string' &&
+                            roll.context.on_behalf_of_name && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-300">
+                                via Mestre
+                              </span>
+                            )}
                           {roll.action_intent && (
                             <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-300">
                               {INTENT_LABELS[roll.action_intent] ?? roll.action_intent}
@@ -908,9 +1306,22 @@ export function UnifiedFeedAndRoller({
                         )}
                       </div>
 
-                      <span className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-black ${badgeClasses}`}>
-                        {meta.label}
-                      </span>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <span className={`rounded-full px-2.5 py-0.5 text-[10px] font-black ${badgeClasses}`}>
+                          {meta.label}
+                        </span>
+                        {isGm && (
+                          <button
+                            type="button"
+                            disabled={busyKey !== null}
+                            onClick={() => void handleClearHistory('rolls', { rollId: roll.id })}
+                            className="rounded-md border border-zinc-800 bg-zinc-950/80 p-1 text-zinc-500 hover:border-red-500/50 hover:text-red-300"
+                            title="Apagar esta rolagem do histórico"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
                     {/* Dados */}
@@ -937,14 +1348,14 @@ export function UnifiedFeedAndRoller({
                       </div>
                     )}
 
-                    {/* Motivo de Kakugo / Complicação / Nota de Arbitragem */}
+                    {/* Kakugo / Complicação / Nota */}
                     {roll.kakugo_spent > 0 && (
                       <p className="rounded-lg border border-purple-500/30 bg-purple-500/10 px-2.5 py-1 text-[11px] text-purple-200">
                         <strong className="inline-flex items-center gap-1">
                           <Flame className="h-3 w-3" />
                           Kakugo (+{roll.kakugo_spent} faixa):
                         </strong>{' '}
-                        {roll.kakugo_reason || 'Determinação ativada'}
+                        {roll.kakugo_reason || 'Narrado em call'}
                       </p>
                     )}
 
@@ -965,7 +1376,7 @@ export function UnifiedFeedAndRoller({
                       </p>
                     )}
 
-                    {/* Rodapé de ações no card: Kakugo (autor) + Arbitrar (Mestre) */}
+                    {/* Ações no card: Kakugo (opcional escrever) + Arbitrar (GM) */}
                     {(canSpendKakugo || isGm) && (
                       <div className="flex flex-wrap items-center gap-2 pt-1">
                         {canSpendKakugo &&
@@ -975,16 +1386,16 @@ export function UnifiedFeedAndRoller({
                                 type="text"
                                 value={kakugoReason}
                                 onChange={(e) => setKakugoReason(e.target.value)}
-                                placeholder="Motivo narrativo do Kakugo (obrigatório)..."
+                                placeholder="Nota opcional (ou narre na call)..."
                                 className="min-w-0 flex-1 rounded-lg border border-purple-500/50 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-100 outline-none"
                               />
                               <button
                                 type="button"
-                                disabled={!kakugoReason.trim() || busyKey !== null}
+                                disabled={busyKey !== null}
                                 onClick={() => void handleUpgradeRollKakugo(roll.id)}
                                 className="rounded-lg bg-purple-500 px-2.5 py-1 text-[11px] font-bold text-white disabled:opacity-40"
                               >
-                                Subir Faixa (-1)
+                                Confirmar (-1)
                               </button>
                               <button
                                 type="button"
@@ -1036,7 +1447,6 @@ export function UnifiedFeedAndRoller({
                     {/* Painel expandido de Arbitragem do Mestre */}
                     {isGm && isAdjOpen && (
                       <div className="space-y-2.5 rounded-xl border border-amber-500/30 bg-zinc-950/90 p-2.5 text-[11px]">
-                        {/* 6 Complicações oficiais */}
                         <div className="space-y-1">
                           <span className="block text-[10px] font-bold uppercase text-amber-300">
                             Cardápio das 6 Complicações (4–5 ou livre)
@@ -1062,7 +1472,6 @@ export function UnifiedFeedAndRoller({
                           </div>
                         </div>
 
-                        {/* Consequência rápida: Ferimento + Tensão + Reembolso Kakugo */}
                         <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800 pt-2">
                           <select
                             value={adjTargetRef}
@@ -1121,7 +1530,6 @@ export function UnifiedFeedAndRoller({
                           )}
                         </div>
 
-                        {/* Criar Tag Narrativa rápida */}
                         <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800 pt-2">
                           <input
                             type="text"
@@ -1149,14 +1557,13 @@ export function UnifiedFeedAndRoller({
                           </button>
                         </div>
 
-                        {/* Nota de arbitragem */}
                         <div className="flex items-center gap-1.5 border-t border-zinc-800 pt-2">
                           <MessageSquare className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
                           <input
                             type="text"
                             value={adjNote}
                             onChange={(e) => setAdjNote(e.target.value)}
-                            placeholder="Nota narrativa / decisão do Mestre..."
+                            placeholder="Nota opcional do Mestre..."
                             className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-amber-400"
                           />
                           <button

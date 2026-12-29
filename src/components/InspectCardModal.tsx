@@ -19,8 +19,11 @@ interface WoundBoxes {
   out: boolean;
 }
 
+export type InspectFocus = 'combined' | 'user_only' | 'stand_only';
+
 export interface InspectTarget {
   source: 'character' | 'npc';
+  focus?: InspectFocus;
   title: string;
   accentColor: string;
   subtitle?: string;
@@ -79,12 +82,87 @@ function isStandStatsMap(obj: Record<string, unknown> | null | undefined): obj i
   return STAND_AXES.some((a) => typeof obj[a.key] === 'string');
 }
 
-export function inspectFromAlly(ally: AllySummary): InspectTarget {
+export function inspectFromAlly(
+  ally: AllySummary,
+  opts?: { focus?: InspectFocus },
+): InspectTarget {
   const vis = { ...DEFAULT_CHAR_VISIBILITY, ...(ally.visibility ?? {}) };
   const blocked = ally.inspectable === false || !vis.inspectable;
+  const focus: InspectFocus = opts?.focus ?? 'combined';
+
+  if (focus === 'user_only') {
+    return {
+      source: 'character',
+      focus,
+      title: blocked ? ally.nick : (ally.char_name || 'Identidade oculta'),
+      subtitle: blocked ? 'Dossiê oculto pelo Mestre' : `${ally.nick} • Stand desacoplado`,
+      accentColor: ally.color || '#f59e0b',
+      portraitUrl: ally.portrait_url ?? null,
+      standName: null,
+      standArtUrl: null,
+      healthState: ally.health_state ?? null,
+      wounds: ally.wounds ?? null,
+      isOut: ally.health_state === 'out',
+      humanStats: ally.human_stats ?? null,
+      standStats: null,
+      extraStats: null,
+      standMeta: null,
+      baseDamage: null,
+      abilityName: null,
+      abilitySummary: null,
+      bio: ally.bio ?? null,
+      appearance: ally.appearance ?? null,
+      inspectBlocked: blocked,
+      hiddenLabels: {
+        portrait: !vis.show_portrait,
+        stats: !vis.show_human_stats,
+      },
+    };
+  }
+
+  if (focus === 'stand_only') {
+    return {
+      source: 'character',
+      focus,
+      title: blocked ? 'Stand ???' : (ally.stand_name || 'Stand oculto'),
+      subtitle: blocked ? 'Stand oculto pelo Mestre' : 'Stand desacoplado',
+      accentColor: '#a855f7',
+      portraitUrl: null,
+      standName: blocked ? null : (ally.stand_name ?? null),
+      standArtUrl: blocked ? null : (ally.stand_art_url ?? null),
+      healthState: null,
+      wounds: null,
+      isOut: false,
+      humanStats: null,
+      standStats: ally.stand_stats ?? null,
+      extraStats: null,
+      standMeta:
+        ally.morphology || ally.era || ally.max_zone || ally.reflex_damage
+          ? {
+              morphology: ally.morphology,
+              era: ally.era,
+              max_zone: ally.max_zone,
+              reflex_damage: ally.reflex_damage,
+            }
+          : null,
+      baseDamage: ally.base_damage ?? null,
+      abilityName: ally.main_ability_name ?? null,
+      abilitySummary: ally.main_ability_summary ?? null,
+      bio: null,
+      appearance: null,
+      inspectBlocked: blocked,
+      hiddenLabels: {
+        stand: !vis.show_stand_name,
+        standArt: !vis.show_stand_art,
+        stats: !vis.show_stand_stats,
+        ability: !vis.show_ability,
+      },
+    };
+  }
 
   return {
     source: 'character',
+    focus,
     title: blocked ? ally.nick : (ally.char_name || 'Identidade oculta'),
     subtitle: blocked ? 'Dossiê oculto pelo Mestre' : ally.nick,
     accentColor: ally.color || '#f59e0b',
@@ -126,11 +204,12 @@ export function inspectFromCharacter(
   ch: Character,
   ownerNick: string,
   ownerColor: string,
-  opts?: { asPlayerPreview?: boolean; showAllyHealth?: boolean },
+  opts?: { asPlayerPreview?: boolean; showAllyHealth?: boolean; focus?: InspectFocus },
 ): InspectTarget {
   const vis = { ...DEFAULT_CHAR_VISIBILITY, ...(ch.visibility_config ?? {}) };
   const preview = opts?.asPlayerPreview ?? false;
   const globalHealth = opts?.showAllyHealth ?? true;
+  const focus: InspectFocus = opts?.focus ?? 'combined';
   const blocked = preview && !vis.inspectable;
 
   const can = (flag: boolean) => !preview || (vis.inspectable && flag);
@@ -142,8 +221,94 @@ export function inspectFromCharacter(
   const appearance =
     typeof ch.optional_data.appearance === 'string' ? ch.optional_data.appearance : null;
 
+  if (focus === 'user_only') {
+    return {
+      source: 'character',
+      focus,
+      title: blocked
+        ? ownerNick
+        : can(vis.show_char_name)
+          ? ch.core_data.char_name || ownerNick
+          : 'Identidade oculta',
+      subtitle: blocked ? 'Oculto para os jogadores' : `${ownerNick} • Stand desacoplado`,
+      accentColor: ownerColor || '#f59e0b',
+      portraitUrl: can(vis.show_portrait) ? portrait : null,
+      standName: null,
+      standArtUrl: null,
+      healthState: can(vis.show_health && globalHealth) ? getHealthLabel(ch.wounds) : null,
+      wounds: can(vis.show_detailed_wounds && globalHealth)
+        ? {
+            light: ch.wounds.light,
+            moderate: ch.wounds.moderate,
+            severe: ch.wounds.severe,
+            out: ch.wounds.out,
+          }
+        : null,
+      isOut: can(vis.show_health && globalHealth) ? ch.wounds.out : false,
+      humanStats: can(vis.show_human_stats) ? ch.core_data.human_stats : null,
+      standStats: null,
+      extraStats: null,
+      standMeta: null,
+      baseDamage: null,
+      abilityName: null,
+      abilitySummary: null,
+      bio: can(vis.show_bio) ? bio : null,
+      appearance: can(vis.show_bio) ? appearance : null,
+      inspectBlocked: blocked,
+      hiddenLabels: {
+        portrait: preview && !vis.show_portrait,
+        stats: preview && !vis.show_human_stats,
+      },
+    };
+  }
+
+  if (focus === 'stand_only') {
+    const resolvedStandName = can(vis.show_stand_name) ? ch.core_data.stand_name || null : null;
+    return {
+      source: 'character',
+      focus,
+      title: blocked ? 'Stand ???' : (resolvedStandName || 'Stand oculto'),
+      subtitle: blocked
+        ? 'Oculto para os jogadores'
+        : preview
+          ? 'Stand desacoplado'
+          : `Stand de ${ch.core_data.char_name || ownerNick}`,
+      accentColor: '#a855f7',
+      portraitUrl: null,
+      standName: resolvedStandName,
+      standArtUrl: can(vis.show_stand_art) ? standArt : null,
+      healthState: null,
+      wounds: null,
+      isOut: false,
+      humanStats: null,
+      standStats: can(vis.show_stand_stats) ? ch.core_data.stats : null,
+      extraStats: null,
+      standMeta: can(vis.show_stand_stats)
+        ? {
+            morphology: ch.core_data.morphology,
+            era: ch.core_data.era,
+            max_zone: ch.core_data.max_zone,
+            reflex_damage: ch.core_data.reflex_damage,
+          }
+        : null,
+      baseDamage: can(vis.show_stand_stats) ? ch.core_data.base_damage : null,
+      abilityName: can(vis.show_ability) ? ch.core_data.main_ability_name || null : null,
+      abilitySummary: can(vis.show_ability) ? ch.core_data.main_ability_summary || null : null,
+      bio: null,
+      appearance: null,
+      inspectBlocked: blocked,
+      hiddenLabels: {
+        stand: preview && !vis.show_stand_name,
+        standArt: preview && !vis.show_stand_art,
+        stats: preview && !vis.show_stand_stats,
+        ability: preview && !vis.show_ability,
+      },
+    };
+  }
+
   return {
     source: 'character',
+    focus,
     title: blocked
       ? ownerNick
       : can(vis.show_char_name)
@@ -337,66 +502,83 @@ export function InspectCardModal({ target, onClose, footerSlot }: InspectCardMod
               </div>
             ) : (
               <>
-                {/* Galeria lado a lado: Personagem + Stand */}
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
-                      {target.source === 'npc' ? 'NPC / Alvo' : 'Usuário'}
-                    </span>
-                    {target.portraitUrl ? (
-                      <button
-                        type="button"
-                        onClick={() => setZoomUrl({ src: target.portraitUrl!, alt: target.title })}
-                        className="group relative block h-56 w-full overflow-hidden rounded-lg bg-zinc-950"
-                      >
-                        <img
-                          src={target.portraitUrl}
-                          alt={target.title}
-                          className="h-full w-full object-cover object-top"
-                        />
-                        <span className="absolute right-2 top-2 rounded bg-black/60 p-1 text-zinc-200 opacity-0 transition group-hover:opacity-100">
-                          <Maximize2 className="h-3.5 w-3.5" />
-                        </span>
-                      </button>
-                    ) : (
-                      <div className="flex h-56 items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 text-xs text-zinc-500">
-                        {target.hiddenLabels.portrait ? 'Imagem oculta pelo Mestre' : 'Sem imagem'}
-                      </div>
-                    )}
-                  </div>
+                {/* Galeria: Usuário + Stand (ou foco exclusivo quando desacoplado) */}
+                {target.focus === 'user_only' && (
+                  <p className="rounded-xl border border-purple-500/30 bg-purple-500/10 px-3 py-2 text-[11px] text-purple-200">
+                    Stand desacoplado no mapa — inspecione o token do Stand para ver os detalhes
+                    dele.
+                  </p>
+                )}
 
-                  <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5">
-                    <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
-                      Stand {target.standName ? `— ${target.standName}` : ''}
-                    </span>
-                    {target.standArtUrl ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setZoomUrl({
-                            src: target.standArtUrl!,
-                            alt: target.standName || 'Stand',
-                          })
-                        }
-                        className="group relative block h-56 w-full overflow-hidden rounded-lg bg-zinc-950"
-                      >
-                        <img
-                          src={target.standArtUrl}
-                          alt={target.standName || 'Stand'}
-                          className="h-full w-full object-contain"
-                        />
-                        <span className="absolute right-2 top-2 rounded bg-black/60 p-1 text-zinc-200 opacity-0 transition group-hover:opacity-100">
-                          <Maximize2 className="h-3.5 w-3.5" />
-                        </span>
-                      </button>
-                    ) : (
-                      <div className="flex h-56 items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 text-xs text-zinc-500">
-                        {target.hiddenLabels.standArt
-                          ? 'Arte do Stand oculta pelo Mestre'
-                          : 'Sem arte de Stand'}
-                      </div>
-                    )}
-                  </div>
+                <div
+                  className={`grid gap-3 ${
+                    target.focus === 'user_only' || target.focus === 'stand_only'
+                      ? 'grid-cols-1'
+                      : 'sm:grid-cols-2'
+                  }`}
+                >
+                  {target.focus !== 'stand_only' && (
+                    <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-zinc-400">
+                        {target.source === 'npc' ? 'NPC / Alvo' : 'Usuário'}
+                      </span>
+                      {target.portraitUrl ? (
+                        <button
+                          type="button"
+                          onClick={() => setZoomUrl({ src: target.portraitUrl!, alt: target.title })}
+                          className="group relative block h-56 w-full overflow-hidden rounded-lg bg-zinc-950"
+                        >
+                          <img
+                            src={target.portraitUrl}
+                            alt={target.title}
+                            className="h-full w-full object-cover object-top"
+                          />
+                          <span className="absolute right-2 top-2 rounded bg-black/60 p-1 text-zinc-200 opacity-0 transition group-hover:opacity-100">
+                            <Maximize2 className="h-3.5 w-3.5" />
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="flex h-56 items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 text-xs text-zinc-500">
+                          {target.hiddenLabels.portrait ? 'Imagem oculta pelo Mestre' : 'Sem imagem'}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {target.focus !== 'user_only' && (
+                    <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-900/60 p-2.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                        Stand {target.standName ? `— ${target.standName}` : ''}
+                      </span>
+                      {target.standArtUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setZoomUrl({
+                              src: target.standArtUrl!,
+                              alt: target.standName || 'Stand',
+                            })
+                          }
+                          className="group relative block h-56 w-full overflow-hidden rounded-lg bg-zinc-950"
+                        >
+                          <img
+                            src={target.standArtUrl}
+                            alt={target.standName || 'Stand'}
+                            className="h-full w-full object-contain"
+                          />
+                          <span className="absolute right-2 top-2 rounded bg-black/60 p-1 text-zinc-200 opacity-0 transition group-hover:opacity-100">
+                            <Maximize2 className="h-3.5 w-3.5" />
+                          </span>
+                        </button>
+                      ) : (
+                        <div className="flex h-56 items-center justify-center rounded-lg border border-dashed border-zinc-800 bg-zinc-950/60 text-xs text-zinc-500">
+                          {target.hiddenLabels.standArt
+                            ? 'Arte do Stand oculta pelo Mestre'
+                            : 'Sem arte de Stand'}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 {/* Ferimentos detalhados (se liberado) */}

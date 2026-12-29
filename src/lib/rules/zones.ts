@@ -158,6 +158,60 @@ export function getStandRangeRadiusPct(
 }
 
 /**
+ * Calcula posição inicial segura (%) para projetar um Stand sempre dentro do seu alcance real.
+ */
+export function getInitialProjectedStandPos(
+  origin: { x_pct: number; y_pct: number },
+  maxZone: ZoneKey,
+  widthMeters: number,
+  aspectRatio = 1.778,
+): { x_pct: number; y_pct: number } {
+  const safeWidth = Math.max(1, widthMeters);
+  const safeRatio = Math.max(0.2, aspectRatio);
+  const heightMeters = safeWidth / safeRatio;
+  const maxMeters = ZONE_META[maxZone].maxMeters;
+  const desiredMeters = Number.isFinite(maxMeters) ? Math.min(1.6, maxMeters * 0.65) : Math.min(3, safeWidth * 0.06);
+
+  const dxPct = Math.min(8, Math.max(1.2, (desiredMeters / safeWidth) * 100));
+  const dyPct = Math.min(8, Math.max(1.2, (desiredMeters * 0.45 / heightMeters) * 100));
+
+  const candidateX = origin.x_pct + dxPct <= 96 ? origin.x_pct + dxPct : Math.max(4, origin.x_pct - dxPct);
+  const candidateY = origin.y_pct - dyPct >= 4 ? origin.y_pct - dyPct : Math.min(96, origin.y_pct + dyPct);
+
+  return {
+    x_pct: Number(candidateX.toFixed(2)),
+    y_pct: Number(candidateY.toFixed(2)),
+  };
+}
+
+/**
+ * Se um ponto alvo ultrapassar maxMeters a partir de origin, traz o ponto para dentro da borda do raio.
+ */
+export function clampPointToMaxMeters(
+  origin: { x_pct: number; y_pct: number },
+  point: { x_pct: number; y_pct: number },
+  maxMeters: number,
+  widthMeters: number,
+  aspectRatio = 1.778,
+): { x_pct: number; y_pct: number; clamped: boolean } {
+  if (!Number.isFinite(maxMeters)) {
+    return { x_pct: point.x_pct, y_pct: point.y_pct, clamped: false };
+  }
+  const dist = distanceMetersBetweenTokens(origin, point, widthMeters, aspectRatio);
+  if (dist <= maxMeters || dist === 0) {
+    return { x_pct: point.x_pct, y_pct: point.y_pct, clamped: false };
+  }
+  const ratio = (maxMeters * 0.95) / dist;
+  const nx = Math.min(98, Math.max(2, origin.x_pct + (point.x_pct - origin.x_pct) * ratio));
+  const ny = Math.min(98, Math.max(2, origin.y_pct + (point.y_pct - origin.y_pct) * ratio));
+  return {
+    x_pct: Number(nx.toFixed(2)),
+    y_pct: Number(ny.toFixed(2)),
+    clamped: true,
+  };
+}
+
+/**
  * Organiza os tokens na Vista Alternativa de 4 Colunas (Colado · Perto · Médio · Longe).
  * Se nenhum token de referência for escolhido, distribui pelo eixo X do mapa (25% cada faixa).
  */

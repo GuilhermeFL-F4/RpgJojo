@@ -52,6 +52,7 @@ export interface RoomSettings {
   show_ally_health: boolean;
   freeze_roleplay_move: boolean;
   players_edit_cosmetics: boolean;
+  mystery_secret_costs_action?: boolean;
 }
 
 export interface CharacterVisibility {
@@ -559,6 +560,12 @@ export interface ReactionPromptPayload {
   effect?: string;
   allowed_reactions: ReactionType[];
   is_aoe?: boolean;
+  reaction_modifier?: number;
+  base_dice?: number;
+  stat_label?: string;
+  is_lowest_mode?: boolean;
+  is_secret?: boolean;
+  gm_reaction_type?: ReactionType | 'narrative';
 }
 
 export interface InteractionRequestPayload {

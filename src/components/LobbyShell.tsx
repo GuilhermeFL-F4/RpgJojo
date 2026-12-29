@@ -48,6 +48,7 @@ import {
 import { useRoom } from '../store/RoomContext';
 import { CharacterSheet } from '../features/sheet/CharacterSheet';
 import { BoardPage } from '../features/board/BoardPage';
+import { DiceRollOverlay } from '../features/board/DiceRollOverlay';
 import { SceneStudio } from '../features/studio/SceneStudio';
 import { RulesPresetsPanel } from './RulesPresetsPanel';
 import {
@@ -1235,7 +1236,9 @@ export function LobbyShell() {
             scenes={snapshot.all_scenes}
             activeScene={snapshot.active_scene}
             tokens={snapshot.tokens}
+            templates={snapshot.entity_templates}
             customClocks={snapshot.custom_clocks}
+            combatState={snapshot.combat_state}
             conditions={snapshot.conditions}
             rollLogs={snapshot.roll_logs}
             prompts={snapshot.prompts}
@@ -1418,6 +1421,12 @@ export function LobbyShell() {
           </>
         )}
       </main>
+
+      <DiceRollOverlay
+        roomId={room.id}
+        rollLogs={snapshot.roll_logs}
+        rulesConfig={rulesConfig}
+      />
 
       <InspectCardModal
         target={inspectTarget}

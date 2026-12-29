@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Bell,
   Dices,
   EyeOff,
@@ -7,23 +8,33 @@ import {
   Loader2,
   MessageSquare,
   Share2,
+  ShieldAlert,
   Sparkles,
   X,
 } from 'lucide-react';
 import type {
+  Character,
   ComboState,
+  Condition,
   ParticipantMe,
   Prompt,
+  ReactionPromptPayload,
+  ReactionType,
   RoomRulesConfig,
   TestRequestPayload,
   WhisperCluePayload,
 } from '../../types';
 import { api, type SessionCreds } from '../../lib/supabase';
 import { resolvePoolSize } from '../../lib/rules/dice';
+import { canReactToPrompt } from '../../lib/rules/permissions';
+import { getSeverityLabelPt } from '../../lib/rules/wounds';
 
 interface PriorityModalsProps {
   creds: SessionCreds;
   me: ParticipantMe;
+  myCharacter: Character | null;
+  myTokenId: string | null;
+  conditions: Condition[];
   rulesConfig: RoomRulesConfig;
   comboState: ComboState;
   prompts: Prompt[];
@@ -32,9 +43,19 @@ interface PriorityModalsProps {
   onError: (msg: string) => void;
 }
 
+const REACTION_LABEL: Record<ReactionType | 'narrative', string> = {
+  narrative: 'Reação / Defesa Narrativa',
+  esquivar: 'Esquivar',
+  bloquear: 'Bloquear',
+  contra_atacar: 'Contra-atacar',
+};
+
 export function PriorityModals({
   creds,
   me,
+  myCharacter,
+  myTokenId,
+  conditions,
   rulesConfig,
   comboState,
   prompts,
@@ -44,11 +65,9 @@ export function PriorityModals({
 }: PriorityModalsProps) {
   const [busyId, setBusyId] = useState<string | null>(null);
   const [minimizedIds, setMinimizedIds] = useState<Record<string, boolean>>({});
-  const [dismissedWhisperIds, setDismissedWhisperIds] = useState<Record<string, boolean>>({});
+  const [dismissedIds, setDismissedIds] = useState<Record<string, boolean>>({});
   const [useComboForTest, setUseComboForTest] = useState(false);
-  const [extraModForTest, setExtraModForTest] = useState(0);
 
-  // Deduplica prompts normais + privados
   const allPrompts = useMemo(() => {
     const map = new Map<string, Prompt>();
     for (const p of prompts) map.set(p.id, p);
@@ -58,10 +77,14 @@ export function PriorityModals({
     );
   }, [prompts, secretPrompts]);
 
-  // Prompts prioritários voltados ao usuário atual
   const actionablePrompts = useMemo(() => {
     return allPrompts.filter((p) => {
-      if (p.kind === 'test_request' && p.status === 'pending' && p.target_participant_id === me.id) {
+      if (dismissedIds[p.id]) return false;
+      if (
+        (p.kind === 'test_request' || p.kind === 'reaction_prompt') &&
+        p.status === 'pending' &&
+        p.target_participant_id === me.id
+      ) {
         return true;
       }
       if (
@@ -74,14 +97,13 @@ export function PriorityModals({
       if (
         p.kind === 'whisper_clue' &&
         p.target_participant_id === me.id &&
-        !p.is_shared &&
-        !dismissedWhisperIds[p.id]
+        !p.is_shared
       ) {
         return true;
       }
       return false;
     });
-  }, [allPrompts, me.id, dismissedWhisperIds]);
+  }, [allPrompts, me.id, dismissedIds]);
 
   const activeModal = actionablePrompts.find((p) => !minimizedIds[p.id]) ?? null;
   const minimizedList = actionablePrompts.filter((p) => minimizedIds[p.id]);
@@ -89,7 +111,7 @@ export function PriorityModals({
   async function handleRollTestRequest(pr: Prompt) {
     const pl = pr.payload as TestRequestPayload;
     const baseDice = typeof pl.base_dice === 'number' ? pl.base_dice : 2;
-    const mod = (typeof pl.modifier === 'number' ? pl.modifier : 0) + extraModForTest;
+    const mod = typeof pl.modifier === 'number' ? pl.modifier : 0;
     setBusyId(pr.id);
     try {
       await api.submitRoll(creds, {
@@ -101,11 +123,48 @@ export function PriorityModals({
         useCombo: useComboForTest && comboState.active,
         isSecret: Boolean(pl.is_secret),
       });
-      setExtraModForTest(0);
       setUseComboForTest(false);
       await onRefresh();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Erro ao rolar teste solicitado.');
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleRollReaction(pr: Prompt) {
+    const pl = pr.payload as ReactionPromptPayload;
+    const baseDice = pl.is_lowest_mode ? 0 : typeof pl.base_dice === 'number' ? pl.base_dice : 2;
+    const gmReactionMod = pl.is_lowest_mode
+      ? 0
+      : typeof pl.reaction_modifier === 'number'
+        ? pl.reaction_modifier
+        : 0;
+    const gmType = pl.gm_reaction_type ?? 'narrative';
+    const statLabel = pl.stat_label || `${baseDice}d6 (Mestre)`;
+
+    setBusyId(pr.id);
+    try {
+      await api.submitRoll(creds, {
+        label: `${REACTION_LABEL[gmType]} vs ${pl.attacker_name} — ${pl.move_name}`,
+        statUsed: statLabel,
+        baseDice,
+        modifier: gmReactionMod,
+        promptId: pr.id,
+        useCombo: false,
+        isSecret: Boolean(pl.is_secret),
+        context: {
+          is_reaction: true,
+          gm_reaction_type: gmType,
+          attacker_name: pl.attacker_name,
+          move_name: pl.move_name,
+          incoming_damage: pl.incoming_damage,
+        },
+      });
+
+      await onRefresh();
+    } catch (err) {
+      onError(err instanceof Error ? err.message : 'Erro ao rolar defesa/reação.');
     } finally {
       setBusyId(null);
     }
@@ -139,7 +198,7 @@ export function PriorityModals({
     setBusyId(pr.id);
     try {
       await api.shareWhisperClue(creds, pr.id);
-      setDismissedWhisperIds((prev) => ({ ...prev, [pr.id]: true }));
+      setDismissedIds((prev) => ({ ...prev, [pr.id]: true }));
       await onRefresh();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Erro ao compartilhar pista com a mesa.');
@@ -150,7 +209,7 @@ export function PriorityModals({
 
   return (
     <>
-      {/* Pílulas de alertas minimizados (para reabrir a qualquer hora sem perder o mapa) */}
+      {/* Pílulas de alertas minimizados */}
       {minimizedList.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {minimizedList.map((pr) => (
@@ -164,16 +223,22 @@ export function PriorityModals({
                   return next;
                 })
               }
-              className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400/60 bg-amber-500/15 px-3 py-1.5 text-xs font-bold text-amber-200 shadow hover:bg-amber-500/25"
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold shadow ${
+                pr.kind === 'reaction_prompt'
+                  ? 'border-red-400/70 bg-red-500/20 text-red-100 hover:bg-red-500/30'
+                  : 'border-amber-400/60 bg-amber-500/15 text-amber-200 hover:bg-amber-500/25'
+              }`}
             >
-              <Bell className="h-3.5 w-3.5 animate-pulse text-amber-400" />
-              {pr.kind === 'test_request'
-                ? 'Pedido de Teste pendente — Abrir'
-                : pr.kind === 'secret_action_request'
-                  ? 'Rolagem Secreta liberada — Abrir'
-                  : pr.kind === 'secret_use_proposal'
-                    ? 'Preparação julgada pelo Mestre — Rolar'
-                    : 'Pista Sussurrada — Abrir'}
+              <Bell className="h-3.5 w-3.5 animate-pulse" />
+              {pr.kind === 'reaction_prompt'
+                ? 'Ataque recebido — Responder!'
+                : pr.kind === 'test_request'
+                  ? 'Pedido de Teste pendente — Abrir'
+                  : pr.kind === 'secret_action_request'
+                    ? 'Rolagem Secreta liberada — Abrir'
+                    : pr.kind === 'secret_use_proposal'
+                      ? 'Preparação julgada pelo Mestre — Rolar'
+                      : 'Pista Sussurrada — Abrir'}
             </button>
           ))}
         </div>
@@ -182,21 +247,168 @@ export function PriorityModals({
       {/* Modal Prioritário Ativo */}
       {activeModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 backdrop-blur-sm">
-          <div className="w-full max-w-md space-y-4 rounded-2xl border border-amber-500/45 bg-zinc-950 p-5 shadow-2xl">
+          <div
+            className={`w-full max-w-md space-y-4 rounded-2xl border bg-zinc-950 p-5 shadow-2xl ${
+              activeModal.kind === 'reaction_prompt'
+                ? 'border-red-500/60'
+                : 'border-amber-500/45'
+            }`}
+          >
+            {/* 0. AÇÃO / ATAQUE DE INIMIGO / NPC (100% definido pelo Mestre — 1 clique p/ jogador!) */}
+            {activeModal.kind === 'reaction_prompt' && (() => {
+              const pl = activeModal.payload as ReactionPromptPayload;
+              const allowed: ReactionType[] = Array.isArray(pl.allowed_reactions)
+                ? pl.allowed_reactions
+                : [];
+              const condCheck = canReactToPrompt(activeModal, conditions, {
+                charId: myCharacter?.id,
+                tokenId: myTokenId,
+              });
+              const canReact = condCheck.allowed && allowed.length > 0;
+              const gmType = pl.gm_reaction_type ?? 'narrative';
+              const baseDice = pl.is_lowest_mode
+                ? 0
+                : typeof pl.base_dice === 'number'
+                  ? pl.base_dice
+                  : 2;
+              const gmReactionMod = pl.is_lowest_mode
+                ? 0
+                : typeof pl.reaction_modifier === 'number'
+                  ? pl.reaction_modifier
+                  : 0;
+              const pool = resolvePoolSize(baseDice, [gmReactionMod], rulesConfig);
+
+              const dmgLabel =
+                pl.incoming_damage === 'tactical'
+                  ? 'Narrativo / Tático'
+                  : getSeverityLabelPt(pl.incoming_damage);
+
+              return (
+                <>
+                  <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
+                    <h3 className="flex items-center gap-2 text-sm font-black text-red-300">
+                      <AlertTriangle className="h-4 w-4 text-red-400" />
+                      Ação de Inimigo / NPC! {pl.is_aoe ? '(Área / AoE)' : ''}
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setMinimizedIds((prev) => ({ ...prev, [activeModal.id]: true }))
+                      }
+                      className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 text-[10px] font-semibold text-zinc-400 hover:text-white"
+                    >
+                      Minimizar
+                    </button>
+                  </div>
+
+                  <div className="space-y-3 text-xs">
+                    <div className="space-y-1 rounded-xl border border-red-500/35 bg-red-500/10 p-3">
+                      <p className="font-black text-zinc-50">
+                        {pl.attacker_name} — {pl.move_name}
+                      </p>
+                      <div className="flex flex-wrap gap-2 text-[11px]">
+                        <span className="rounded bg-zinc-950/80 px-2 py-0.5 font-mono text-amber-300">
+                          Rank {pl.attack_rank}
+                        </span>
+                        <span className="rounded bg-zinc-950/80 px-2 py-0.5 font-bold text-red-200">
+                          {dmgLabel}
+                        </span>
+                        {gmType !== 'narrative' && (
+                          <span className="rounded bg-zinc-950/80 px-2 py-0.5 font-semibold text-zinc-200">
+                            {REACTION_LABEL[gmType]}
+                          </span>
+                        )}
+                      </div>
+                      {pl.effect && (
+                        <p className="pt-1 text-[11px] text-amber-200">
+                          <strong>Efeito:</strong> {pl.effect}
+                        </p>
+                      )}
+                    </div>
+
+                    {!canReact ? (
+                      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/80 p-3 text-center">
+                        <ShieldAlert className="mx-auto h-6 w-6 text-red-400" />
+                        <p className="font-semibold text-zinc-200">
+                          {!condCheck.allowed
+                            ? condCheck.reason
+                            : 'Sem reação possível para esta ação (inevitável / Tempo Parado).'}
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setDismissedIds((prev) => ({ ...prev, [activeModal.id]: true }))
+                          }
+                          className="rounded-xl bg-zinc-800 px-4 py-2 text-xs font-bold text-zinc-100 hover:bg-zinc-700"
+                        >
+                          Entendido
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {/* Parâmetros fechados definidos 100% pelo Mestre */}
+                        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 p-2.5 text-[11px]">
+                          <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 font-semibold text-zinc-200">
+                            Definido pelo Mestre:{' '}
+                            <strong className="text-amber-300">
+                              {pl.stat_label || `${baseDice}d6`}
+                            </strong>
+                          </span>
+                          {!pl.is_lowest_mode && gmReactionMod !== 0 && (
+                            <span className="rounded-lg border border-zinc-800 bg-zinc-950 px-2 py-1 font-mono text-zinc-200">
+                              {gmReactionMod > 0
+                                ? `+${gmReactionMod}d vantagem`
+                                : `−${Math.abs(gmReactionMod)}d desvantagem`}
+                            </span>
+                          )}
+                          {pl.is_secret && (
+                            <span className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 font-bold text-sky-200">
+                              <EyeOff className="h-3 w-3" />
+                              Teste Cego (Só GM vê)
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between pt-1">
+                          <span className="font-mono text-xs font-bold text-amber-300">
+                            Pool final:{' '}
+                            {pool.isLowestMode ? `${pool.diceToRoll}d6 menor` : `${pool.diceToRoll}d6`}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() => void handleRollReaction(activeModal)}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-red-500 px-4 py-2 text-xs font-black text-white hover:bg-red-400 disabled:opacity-40"
+                          >
+                            {busyId === activeModal.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Dices className="h-3.5 w-3.5" />
+                            )}
+                            Rolar Dados
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
+
             {/* 1. PEDIDO DE TESTE DO MESTRE */}
             {activeModal.kind === 'test_request' && (() => {
               const pl = activeModal.payload as TestRequestPayload;
               const baseDice = typeof pl.base_dice === 'number' ? pl.base_dice : 2;
               const gmMod = typeof pl.modifier === 'number' ? pl.modifier : 0;
               const comboDice = useComboForTest && comboState.active ? comboState.bonus_dice : 0;
-              const pool = resolvePoolSize(baseDice, [gmMod + extraModForTest, comboDice], rulesConfig);
+              const pool = resolvePoolSize(baseDice, [gmMod, comboDice], rulesConfig);
 
               return (
                 <>
                   <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
                     <h3 className="flex items-center gap-2 text-sm font-black text-amber-300">
                       <Dices className="h-4 w-4" />
-                      Pedido de Teste do Mestre
+                      Sua Vez de Rolar!
                     </h3>
                     <button
                       type="button"
@@ -210,44 +422,30 @@ export function PriorityModals({
                   </div>
 
                   <div className="space-y-2 text-xs">
-                    <p className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 text-zinc-100">
-                      {pl.reason || 'O Mestre pediu um teste.'}
-                    </p>
+                    {pl.reason && (
+                      <p className="rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 text-zinc-100">
+                        {pl.reason}
+                      </p>
+                    )}
 
                     <div className="flex flex-wrap items-center gap-2 text-[11px]">
                       <span className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 font-semibold text-zinc-200">
-                        Atributo: <strong className="text-amber-300">{pl.stat}</strong>
+                        Status: <strong className="text-amber-300">{pl.stat}</strong>
                       </span>
                       <span className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-zinc-200">
-                        Base {baseDice}d {gmMod !== 0 ? (gmMod > 0 ? `+ ${gmMod}d` : `- ${Math.abs(gmMod)}d`) : ''}
+                        Base {baseDice}d{' '}
+                        {gmMod !== 0
+                          ? gmMod > 0
+                            ? `+ ${gmMod}d vantagem`
+                            : `− ${Math.abs(gmMod)}d desvantagem`
+                          : '(normal)'}
                       </span>
                       {pl.is_secret && (
                         <span className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/15 px-2 py-1 font-bold text-sky-200">
                           <EyeOff className="h-3 w-3" />
-                          Teste Secreto (só GM vê)
+                          Teste Cego (só GM vê)
                         </span>
                       )}
-                    </div>
-
-                    {/* Ajuste fino livre caso combinado na hora */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-2 text-[11px]">
-                      <span className="text-zinc-400">Ajuste extra (combinado na hora):</span>
-                      <div className="flex items-center gap-1">
-                        {[-2, -1, 0, 1, 2].map((m) => (
-                          <button
-                            key={m}
-                            type="button"
-                            onClick={() => setExtraModForTest(m)}
-                            className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold ${
-                              extraModForTest === m
-                                ? 'bg-amber-400 text-zinc-950'
-                                : 'border border-zinc-700 bg-zinc-950 text-zinc-400'
-                            }`}
-                          >
-                            {m > 0 ? `+${m}` : m}
-                          </button>
-                        ))}
-                      </div>
                     </div>
 
                     {comboState.active && (
@@ -437,7 +635,7 @@ export function PriorityModals({
                     <button
                       type="button"
                       onClick={() =>
-                        setDismissedWhisperIds((prev) => ({ ...prev, [activeModal.id]: true }))
+                        setDismissedIds((prev) => ({ ...prev, [activeModal.id]: true }))
                       }
                       className="rounded-lg border border-zinc-800 bg-zinc-900 p-1 text-zinc-400 hover:text-white"
                     >
@@ -453,7 +651,7 @@ export function PriorityModals({
                     <button
                       type="button"
                       onClick={() =>
-                        setDismissedWhisperIds((prev) => ({ ...prev, [activeModal.id]: true }))
+                        setDismissedIds((prev) => ({ ...prev, [activeModal.id]: true }))
                       }
                       className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-300 hover:border-zinc-500"
                     >

@@ -32,6 +32,8 @@ interface ActionComposerProps {
   rulesConfig: RoomRulesConfig;
   character: Character | null;
   myToken: SceneToken | null;
+  tokens: SceneToken[];
+  selectedTokenId?: string | null;
   activeSecretPreps: SecretPreparation[];
   initialTab?: 'action' | 'secret';
   preselectedPrepId?: string | null;
@@ -60,20 +62,25 @@ export function ActionComposer({
   rulesConfig,
   character,
   myToken,
+  tokens,
+  selectedTokenId = null,
   activeSecretPreps,
-  initialTab = 'action',
+  initialTab,
   preselectedPrepId = null,
   onClearPreselectedPrep,
   onRefresh,
   onError,
 }: ActionComposerProps) {
-  const [tab, setTab] = useState<'action' | 'secret'>(initialTab);
+  const defaultTab: 'action' | 'secret' =
+    initialTab ?? (isGm || roomMode === 'modo_b' ? 'action' : 'secret');
+  const [tab, setTab] = useState<'action' | 'secret'>(defaultTab);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
 
-  // Aba 1: Ação Pública / Proposta de Uso de Segredo
-  const [intent, setIntent] = useState<PublicIntent>('free');
+  // Aba 1: Requisição de Rolagem (Jogador) / Ação Rápida (Mestre)
+  const [intent, setIntent] = useState<PublicIntent>('attack');
   const [description, setDescription] = useState('');
+  const [targetTokenId, setTargetTokenId] = useState<string>('');
   const [statKey, setStatKey] = useState<string>('manual');
   const [manualBaseDice, setManualBaseDice] = useState(2);
   const [modifier, setModifier] = useState(0);
@@ -81,14 +88,14 @@ export function ActionComposer({
   const [linkedPrepId, setLinkedPrepId] = useState<string>('');
   const [connectionText, setConnectionText] = useState('');
 
-  // Aba 2: Ação Secreta (Privada p/ Mestre)
+  // Aba 2: Ação Secreta (única que precisa escrever — privada entre jogador e Mestre!)
   const [secretTitle, setSecretTitle] = useState('');
   const [secretDesc, setSecretDesc] = useState('');
   const [secretCreateMarker, setSecretCreateMarker] = useState(false);
   const [secretStatHint, setSecretStatHint] = useState('');
 
   useEffect(() => {
-    setTab(initialTab);
+    if (initialTab) setTab(initialTab);
   }, [initialTab]);
 
   useEffect(() => {
@@ -101,7 +108,7 @@ export function ActionComposer({
 
   const statChoices = useMemo(() => {
     const list: Array<{ key: string; label: string; dice: number }> = [
-      { key: 'manual', label: 'Livre (manual)', dice: manualBaseDice },
+      { key: 'manual', label: 'Manual', dice: manualBaseDice },
     ];
     if (character) {
       const h = character.core_data.human_stats;
@@ -134,50 +141,83 @@ export function ActionComposer({
   const comboDice = useCombo && comboState.active ? comboState.bonus_dice : 0;
   const pool = resolvePoolSize(baseDice, [modifier, comboDice], rulesConfig);
 
-  const canRollPublicAction =
-    isGm || roomMode === 'modo_b' || freeRollEnabled || Boolean(linkedPrepId);
+  const canRollPublicAction = isGm;
+  const intentLabel = INTENT_OPTIONS.find((i) => i.value === intent)?.label ?? 'Ação';
+
+  // Para jogador requisitar rolagem: escolhe alvo selecionado (ou escolhido no dropdown), ou próprio token, ou 1º token da cena
+  const resolvedRequestTokenId = useMemo(() => {
+    if (targetTokenId && tokens.some((t) => t.id === targetTokenId)) return targetTokenId;
+    if (selectedTokenId && tokens.some((t) => t.id === selectedTokenId)) return selectedTokenId;
+    if (myToken && tokens.some((t) => t.id === myToken.id)) return myToken.id;
+    return tokens[0]?.id ?? null;
+  }, [targetTokenId, selectedTokenId, myToken, tokens]);
+
+  // Nota: freeRollEnabled segue disponível na aba Dados se o Mestre ligar explicitamente
+  void freeRollEnabled;
 
   async function handleSubmitPublicAction() {
-    if (!description.trim() || busy) return;
+    if (busy) return;
     setBusy(true);
     setFeedback(null);
+    const autoDesc = description.trim() || intentLabel;
+
     try {
       if (linkedPrepId) {
         if (!connectionText.trim()) {
-          onError('Explique ao Mestre como a preparação secreta ajuda nesta ação.');
+          onError('Escreva em segredo ao Mestre como a preparação secreta ajuda agora.');
           setBusy(false);
           return;
         }
         await api.playerProposeSecretUse(creds, {
           secretPrepId: linkedPrepId,
           actionIntent: intent,
-          actionDescription: description.trim(),
+          actionDescription: autoDesc,
           connectionExplanation: connectionText.trim(),
-          statUsed: statKey === 'manual' ? null : statKey,
-          baseDice,
-          modifier,
+          statUsed: isGm && statKey !== 'manual' ? statKey : null,
+          baseDice: isGm ? baseDice : 2,
+          modifier: isGm ? modifier : 0,
           useCombo: useCombo && comboState.active,
         });
-        setFeedback('Proposta enviada em sigilo ao Mestre para julgamento (+1d / 0d).');
+        setFeedback('Proposta secreta enviada ao Mestre para julgamento (+1d / 0d).');
         setDescription('');
         setConnectionText('');
         setLinkedPrepId('');
-      } else {
+      } else if (!isGm) {
+        // Jogador NÃO customiza dados: envia Requisição de Rolagem ao Mestre (narra na call!)
+        if (!resolvedRequestTokenId) {
+          onError('Aguarde o Mestre colocar um token na cena ou disparar a rolagem pelo painel Dados.');
+          setBusy(false);
+          return;
+        }
+        const prefix = roomMode === 'modo_b' ? `[Combate • ${intentLabel}]` : `[Rolagem • ${intentLabel}]`;
+        const comboPart = useCombo && comboState.active ? ' + Combo' : '';
+        const notePart = description.trim() ? ` ${description.trim()}` : ' Narrado em call';
+        await api.playerRequestInteraction(
+          creds,
+          resolvedRequestTokenId,
+          `${prefix}${comboPart}${notePart}`,
+        );
+        setFeedback('Requisição de rolagem enviada! O Mestre vai definir/rodar os dados.');
+        setDescription('');
+        setUseCombo(false);
+      } else if (canRollPublicAction) {
         await api.playerExecuteTurnAction(creds, {
           actionIntent: intent,
-          actionDescription: description.trim(),
+          actionDescription:
+            description.trim() ||
+            (statKey === 'manual' ? intentLabel : `${intentLabel} (${statKey})`),
           statUsed: statKey === 'manual' ? null : statKey,
           baseDice,
           modifier,
           useCombo: useCombo && comboState.active,
         });
-        setFeedback('Ação rolada e registrada no feed.');
+        setFeedback('Rolagem registrada no feed.');
         setDescription('');
         setUseCombo(false);
       }
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Erro ao executar ação.');
+      onError(err instanceof Error ? err.message : 'Erro ao enviar ação.');
     } finally {
       setBusy(false);
     }
@@ -200,7 +240,7 @@ export function ActionComposer({
       setSecretDesc('');
       setSecretStatHint('');
       setSecretCreateMarker(false);
-      setFeedback('Ação Secreta enviada apenas ao Mestre (zero aviso para os outros jogadores).');
+      setFeedback('Ação Secreta enviada só ao Mestre (zero aviso para os outros jogadores).');
       await onRefresh();
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Erro ao enviar Ação Secreta.');
@@ -211,24 +251,9 @@ export function ActionComposer({
 
   return (
     <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/80 p-3.5">
-      {/* Abas */}
+      {/* Abas: Ação Secreta (escrita privada p/ Mestre) & Ação Rápida / Combate (sem precisar digitar) */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex rounded-xl border border-zinc-800 bg-zinc-950 p-0.5">
-          <button
-            type="button"
-            onClick={() => {
-              setTab('action');
-              setFeedback(null);
-            }}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition ${
-              tab === 'action'
-                ? 'bg-amber-400 text-zinc-950'
-                : 'text-zinc-400 hover:text-zinc-100'
-            }`}
-          >
-            <Swords className="h-3.5 w-3.5" />
-            Declarar Ação
-          </button>
           <button
             type="button"
             onClick={() => {
@@ -242,7 +267,22 @@ export function ActionComposer({
             }`}
           >
             <EyeOff className="h-3.5 w-3.5" />
-            Ação Secreta (Só GM)
+            Ação Secreta (Privada p/ Mestre)
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTab('action');
+              setFeedback(null);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-bold transition ${
+              tab === 'action'
+                ? 'bg-amber-400 text-zinc-950'
+                : 'text-zinc-400 hover:text-zinc-100'
+            }`}
+          >
+            <Swords className="h-3.5 w-3.5" />
+            {isGm ? 'Ação Rápida / Combate' : 'Pedir Rolagem / Ação'}
           </button>
         </div>
 
@@ -251,9 +291,65 @@ export function ActionComposer({
         )}
       </div>
 
-      {tab === 'action' ? (
+      {tab === 'secret' ? (
         <div className="space-y-2.5 text-xs">
-          {/* Intenção */}
+          <p className="text-[11px] text-zinc-400">
+            Use para o que não pode falar na call: apenas o{' '}
+            <strong className="text-sky-300">Mestre</strong> vê este pedido.
+          </p>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <input
+              type="text"
+              value={secretTitle}
+              onChange={(e) => setSecretTitle(e.target.value)}
+              placeholder="O que faz em segredo (ex.: Marco a porta com tinta)"
+              className="rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
+            />
+            <input
+              type="text"
+              value={secretStatHint}
+              onChange={(e) => setSecretStatHint(e.target.value)}
+              placeholder="Atributo sugerido (opcional)"
+              className="rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
+            />
+          </div>
+          <textarea
+            rows={2}
+            value={secretDesc}
+            onChange={(e) => setSecretDesc(e.target.value)}
+            placeholder="Detalhes privados para o Mestre (opcional)..."
+            className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-300">
+              <input
+                type="checkbox"
+                checked={secretCreateMarker}
+                onChange={(e) => setSecretCreateMarker(e.target.checked)}
+                className="h-3.5 w-3.5 accent-sky-400"
+              />
+              <MapPin className="h-3.5 w-3.5 text-sky-400" />
+              Pedir marca privada (Dono + GM) na minha posição
+            </label>
+
+            <button
+              type="button"
+              disabled={!secretTitle.trim() || busy}
+              onClick={() => void handleSubmitSecretAction()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-400 px-4 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-sky-300 disabled:opacity-40"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Send className="h-3.5 w-3.5" />
+              )}
+              Enviar ao Mestre
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2.5 text-xs">
+          {/* Intenção rápida (1 clique, sem precisar digitar) */}
           <div className="flex flex-wrap gap-1.5">
             {INTENT_OPTIONS.map((opt) => (
               <button
@@ -271,29 +367,20 @@ export function ActionComposer({
             ))}
           </div>
 
-          {/* Descrição narrativa */}
-          <input
-            type="text"
-            value={description}
-            onChange={(e) => setDescription(e.target.value)}
-            placeholder="Descreva o que faz e como faz (ex.: Ergo uma parede de pedra para bloquear a linha de visão...)"
-            className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-amber-400"
-          />
-
           {/* Vínculo opcional com Preparação Secreta */}
           {activeSecretPreps.length > 0 && (
             <div className="space-y-1.5 rounded-xl border border-sky-500/30 bg-sky-500/5 p-2.5">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1 text-[11px] font-bold text-sky-300">
                   <Link2 className="h-3.5 w-3.5" />
-                  Vincular Preparação Secreta (opcional):
+                  Usar Preparação Secreta:
                 </span>
                 <select
                   value={linkedPrepId}
                   onChange={(e) => setLinkedPrepId(e.target.value)}
                   className="rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-sky-400"
                 >
-                  <option value="">Nenhuma (ação normal)</option>
+                  <option value="">Nenhuma</option>
                   {activeSecretPreps.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.title}
@@ -306,172 +393,182 @@ export function ActionComposer({
                   type="text"
                   value={connectionText}
                   onChange={(e) => setConnectionText(e.target.value)}
-                  placeholder="Explique ao Mestre como essa preparação ajuda agora (ele decide se dá +1d ou 0d)..."
+                  placeholder="Explique em segredo ao Mestre como ela ajuda agora (ele decide +1d ou 0d)..."
                   className="w-full rounded-lg border border-sky-500/40 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-sky-400"
                 />
               )}
             </div>
           )}
 
-          {/* Status / Base + Vantagem/Desvantagem livre */}
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5">
-            <select
-              aria-label="Atributo ou base de dados"
-              value={statKey}
-              onChange={(e) => setStatKey(e.target.value)}
-              className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-semibold text-zinc-100 outline-none focus:border-amber-400"
-            >
-              {statChoices.map((sc) => (
-                <option key={sc.key} value={sc.key}>
-                  {sc.label}
-                </option>
-              ))}
-            </select>
+          {/* Controle do Jogador (SOMENTE requisição ao Mestre — zero customização de dados) vs Mestre */}
+          {!isGm ? (
+            <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5">
+              <p className="text-[11px] text-zinc-400">
+                Fale na call o que vai fazer e clique para{' '}
+                <strong className="text-amber-300">requisitar a rolagem</strong> — o Mestre escolhe
+                os dados e roda ou libera para você.
+              </p>
 
-            {statKey === 'manual' && (
-              <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px]">
-                <span className="text-zinc-400">Base:</span>
+              <div className="flex flex-wrap items-center gap-2">
+                {tokens.length > 0 && !linkedPrepId && (
+                  <select
+                    aria-label="Alvo na cena"
+                    value={targetTokenId}
+                    onChange={(e) => setTargetTokenId(e.target.value)}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-semibold text-zinc-100 outline-none focus:border-amber-400"
+                  >
+                    <option value="">
+                      Alvo: {selectedTokenId ? 'Token selecionado' : 'Meu personagem / Cena'}
+                    </option>
+                    {tokens.map((tok) => (
+                      <option key={tok.id} value={tok.id}>
+                        {tok.label}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
+                {comboState.active && (
+                  <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-500/15 px-2 py-1 text-[10px] font-bold text-purple-200">
+                    <input
+                      type="checkbox"
+                      checked={useCombo}
+                      onChange={(e) => setUseCombo(e.target.checked)}
+                      className="h-3 w-3 accent-purple-400"
+                    />
+                    <Sparkles className="h-3 w-3" />
+                    Quero usar Combo (+{comboState.bonus_dice}d)
+                  </label>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => setManualBaseDice((d) => Math.max(0, d - 1))}
-                  className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  disabled={
+                    busy ||
+                    (Boolean(linkedPrepId) && !connectionText.trim()) ||
+                    (!linkedPrepId && !resolvedRequestTokenId)
+                  }
+                  onClick={() => void handleSubmitPublicAction()}
+                  className="ml-auto inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-4 py-1.5 text-xs font-black text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
                 >
-                  −
-                </button>
-                <span className="font-mono font-bold text-amber-300">{manualBaseDice}d</span>
-                <button
-                  type="button"
-                  onClick={() => setManualBaseDice((d) => Math.min(rulesConfig.max_dice, d + 1))}
-                  className="px-1 font-bold text-zinc-300 hover:text-amber-300"
-                >
-                  +
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Send className="h-3.5 w-3.5" />
+                  )}
+                  {linkedPrepId ? 'Enviar p/ Julgamento' : `Pedir Rolagem (${intentLabel})`}
                 </button>
               </div>
-            )}
-
-            <div className="flex flex-wrap items-center gap-1">
-              <span className="text-[10px] font-semibold uppercase text-zinc-400">Vant/Desv:</span>
-              {QUICK_MODS.map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => setModifier(m)}
-                  className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition ${
-                    modifier === m
-                      ? m > 0
-                        ? 'bg-emerald-400 text-zinc-950'
-                        : m < 0
-                          ? 'bg-red-400 text-zinc-950'
-                          : 'bg-amber-400 text-zinc-950'
-                      : 'border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
-                  }`}
-                >
-                  {m > 0 ? `+${m}` : m}
-                </button>
-              ))}
             </div>
-
-            {comboState.active && (
-              <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-500/15 px-2 py-1 text-[10px] font-bold text-purple-200">
-                <input
-                  type="checkbox"
-                  checked={useCombo}
-                  onChange={(e) => setUseCombo(e.target.checked)}
-                  className="h-3 w-3 accent-purple-400"
-                />
-                <Sparkles className="h-3 w-3" />
-                Usar Combo de {comboState.from_name} (+{comboState.bonus_dice}d)
-              </label>
-            )}
-
-            <div className="ml-auto flex items-center gap-2">
-              <span className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] font-bold text-amber-300">
-                {pool.isLowestMode
-                  ? `${pool.diceToRoll}d6 (menor)`
-                  : `${pool.diceToRoll}d6${pool.cappedAtSix ? ` (teto ${rulesConfig.max_dice}d)` : ''}`}
-              </span>
-
-              <button
-                type="button"
-                disabled={
-                  busy ||
-                  !description.trim() ||
-                  (Boolean(linkedPrepId) && !connectionText.trim()) ||
-                  !canRollPublicAction
-                }
-                onClick={() => void handleSubmitPublicAction()}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-2.5">
+              <select
+                aria-label="Atributo ou base manual"
+                value={statKey}
+                onChange={(e) => setStatKey(e.target.value)}
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 text-[11px] font-semibold text-zinc-100 outline-none focus:border-amber-400"
               >
-                {busy ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : linkedPrepId ? (
-                  <Send className="h-3.5 w-3.5" />
-                ) : (
-                  <Dices className="h-3.5 w-3.5" />
-                )}
-                {linkedPrepId ? 'Enviar p/ Julgamento' : 'Agir & Rolar'}
-              </button>
-            </div>
-          </div>
+                {statChoices.map((sc) => (
+                  <option key={sc.key} value={sc.key}>
+                    {sc.label}
+                  </option>
+                ))}
+              </select>
 
-          {!canRollPublicAction && (
+              {statKey === 'manual' && (
+                <div className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setManualBaseDice((d) => Math.max(0, d - 1))}
+                    className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  >
+                    −
+                  </button>
+                  <span className="font-mono font-bold text-amber-300">{manualBaseDice}d</span>
+                  <button
+                    type="button"
+                    onClick={() => setManualBaseDice((d) => Math.min(rulesConfig.max_dice, d + 1))}
+                    className="px-1 font-bold text-zinc-300 hover:text-amber-300"
+                  >
+                    +
+                  </button>
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1">
+                <span className="text-[10px] font-semibold uppercase text-zinc-400">Vant/Desv:</span>
+                {QUICK_MODS.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => setModifier(m)}
+                    className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-bold transition ${
+                      modifier === m
+                        ? m > 0
+                          ? 'bg-emerald-400 text-zinc-950'
+                          : m < 0
+                            ? 'bg-red-400 text-zinc-950'
+                            : 'bg-amber-400 text-zinc-950'
+                        : 'border border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
+                    }`}
+                  >
+                    {m > 0 ? `+${m}` : m}
+                  </button>
+                ))}
+              </div>
+
+              {comboState.active && (
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-purple-500/40 bg-purple-500/15 px-2 py-1 text-[10px] font-bold text-purple-200">
+                  <input
+                    type="checkbox"
+                    checked={useCombo}
+                    onChange={(e) => setUseCombo(e.target.checked)}
+                    className="h-3 w-3 accent-purple-400"
+                  />
+                  <Sparkles className="h-3 w-3" />
+                  Combo (+{comboState.bonus_dice}d)
+                </label>
+              )}
+
+              <div className="ml-auto flex items-center gap-2">
+                <span className="rounded-lg border border-zinc-800 bg-zinc-900 px-2 py-1 font-mono text-[11px] font-bold text-amber-300">
+                  {pool.isLowestMode ? `${pool.diceToRoll}d6 menor` : `${pool.diceToRoll}d6`}
+                </span>
+
+                <button
+                  type="button"
+                  disabled={busy || (Boolean(linkedPrepId) && !connectionText.trim())}
+                  onClick={() => void handleSubmitPublicAction()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-amber-300 disabled:opacity-40"
+                >
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : linkedPrepId ? (
+                    <Send className="h-3.5 w-3.5" />
+                  ) : (
+                    <Dices className="h-3.5 w-3.5" />
+                  )}
+                  {linkedPrepId ? 'Enviar p/ Julgamento' : 'Rolar'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Nota curta opcional */}
+          <input
+            type="text"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Nota curta opcional (pode deixar vazio e narrar na call)..."
+            className="w-full rounded-xl border border-zinc-800 bg-zinc-950/60 px-3 py-1.5 text-[11px] text-zinc-200 outline-none focus:border-amber-400"
+          />
+
+          {!isGm && !linkedPrepId && !resolvedRequestTokenId && (
             <p className="text-[11px] text-zinc-500">
-              Rolagem livre fora do Combate está desativada — aguarde um Pedido de Teste do Mestre,
-              envie uma Ação Secreta ou peça para o Mestre ativar Rolagem Livre.
+              Aguarde o Mestre adicionar um token na cena (ou disparar sua rolagem pelo painel de
+              Dados).
             </p>
           )}
-        </div>
-      ) : (
-        <div className="space-y-2.5 text-xs">
-          <p className="text-[11px] text-zinc-400">
-            Apenas o <strong className="text-sky-300">Mestre</strong> recebe este pedido. Ele
-            decide se aceita direto, pede rolagem secreta ou nega (com custo zero).
-          </p>
-          <div className="grid gap-2 sm:grid-cols-2">
-            <input
-              type="text"
-              value={secretTitle}
-              onChange={(e) => setSecretTitle(e.target.value)}
-              placeholder="Título curto (ex.: Marcar a porta com tinta)"
-              className="rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-            />
-            <input
-              type="text"
-              value={secretStatHint}
-              onChange={(e) => setSecretStatHint(e.target.value)}
-              placeholder="Atributo sugerido (opcional, ex.: Precisão / Mente)"
-              className="rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-            />
-          </div>
-          <textarea
-            rows={2}
-            value={secretDesc}
-            onChange={(e) => setSecretDesc(e.target.value)}
-            placeholder="Descreva o que faz escondido e onde..."
-            className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-100 outline-none focus:border-sky-400"
-          />
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-zinc-300">
-              <input
-                type="checkbox"
-                checked={secretCreateMarker}
-                onChange={(e) => setSecretCreateMarker(e.target.checked)}
-                className="h-3.5 w-3.5 accent-sky-400"
-              />
-              <MapPin className="h-3.5 w-3.5 text-sky-400" />
-              Pedir marca privada (Dono + GM) na minha posição atual
-            </label>
-
-            <button
-              type="button"
-              disabled={!secretTitle.trim() || busy}
-              onClick={() => void handleSubmitSecretAction()}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-sky-400 px-4 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-sky-300 disabled:opacity-40"
-            >
-              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-              Enviar em Segredo
-            </button>
-          </div>
         </div>
       )}
     </section>
