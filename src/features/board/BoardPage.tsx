@@ -6,6 +6,7 @@ import {
   Dices,
   EyeOff,
   Layers,
+  Lock,
   Map as MapIcon,
   MapPin,
   Plus,
@@ -38,6 +39,7 @@ import type {
   VisibilityScope,
 } from '../../types';
 import { api, type SessionCreds } from '../../lib/supabase';
+import { getCombatActionAccess } from '../../lib/rules/permissions';
 import { useRoom } from '../../store/RoomContext';
 import {
   InspectCardModal,
@@ -348,6 +350,8 @@ export function BoardPage({
             : isGm
               ? inspectAsPlayer
               : false;
+        const hideStandOnInspect =
+          !isGm && Boolean(inspectingLinkedChar.optional_data?.stand_hidden_from_owner);
         return inspectFromCharacter(
           inspectingLinkedChar,
           owner?.nick ?? inspectingToken.label,
@@ -355,7 +359,7 @@ export function BoardPage({
           {
             asPlayerPreview: asPreview,
             showAllyHealth: room.settings.show_ally_health,
-            focus: effectiveFocus,
+            focus: hideStandOnInspect ? 'user_only' : effectiveFocus,
           },
         );
       }
@@ -489,6 +493,27 @@ export function BoardPage({
     selectedMarker && selectedMarker.owner_participant_id === me.id,
   );
 
+  const combatActionAccess = useMemo(
+    () =>
+      getCombatActionAccess({
+        isGm,
+        room,
+        combatState,
+        participantId: me.id,
+      }),
+    [isGm, room, combatState, me.id],
+  );
+  const combatActionBlocked = !combatActionAccess.allowed;
+  const combatActionBlockedReason = combatActionAccess.reason;
+
+  // Desarma movimento automaticamente se o turno do jogador acabar ou o Mestre bloquear
+  useEffect(() => {
+    if (combatActionBlocked) {
+      setMoveArmed(false);
+      setStandMoveArmed(false);
+    }
+  }, [combatActionBlocked]);
+
   const { canMoveSelected, moveBlockedReason } = useMemo(() => {
     if (!selectedToken && !selectedMarker) {
       return { canMoveSelected: false, moveBlockedReason: undefined };
@@ -501,6 +526,12 @@ export function BoardPage({
     }
     if (!isSelectedMyChar && !isSelectedMyMarker) {
       return { canMoveSelected: false, moveBlockedReason: undefined };
+    }
+    if (combatActionBlocked) {
+      return {
+        canMoveSelected: false,
+        moveBlockedReason: combatActionBlockedReason || 'Aguarde seu turno para se mover.',
+      };
     }
     if (globalMoveLocked) {
       return { canMoveSelected: false, moveBlockedReason: 'Movimento global travado pelo Mestre.' };
@@ -516,6 +547,8 @@ export function BoardPage({
     isGm,
     isSelectedMyChar,
     isSelectedMyMarker,
+    combatActionBlocked,
+    combatActionBlockedReason,
     globalMoveLocked,
     selectedTokenV2,
   ]);
@@ -655,6 +688,8 @@ export function BoardPage({
             canInspect={selectedToken ? canInspectToken(selectedToken) : false}
             canMove={canMoveSelected}
             moveBlockedReason={moveBlockedReason}
+            combatActionBlocked={combatActionBlocked}
+            combatActionBlockedReason={combatActionBlockedReason}
             moveArmed={moveArmed}
             standMoveArmed={standMoveArmed}
             isMyCharacterToken={isSelectedMyChar}
@@ -953,6 +988,7 @@ export function BoardPage({
       return (
         <GmPlayersDrawer
           creds={creds}
+          room={room}
           roomMode={room.mode}
           rulesConfig={rulesConfig}
           comboState={room.combo_state}
@@ -964,6 +1000,7 @@ export function BoardPage({
           secretPrompts={secretPrompts}
           secretPreparations={secretPreps}
           mysteryMoveUsedBy={mysteryMoveUsedBy}
+          onRoomUpdated={onRoomUpdated}
           onInspectCharacter={(ch) => {
             setVisibilityError(null);
             setInspectAsPlayer(false);
@@ -996,6 +1033,8 @@ export function BoardPage({
           secretRolls={secretRolls}
           prompts={prompts}
           secretPrompts={secretPrompts}
+          combatActionBlocked={combatActionBlocked}
+          combatActionBlockedReason={combatActionBlockedReason}
           onRoomUpdated={onRoomUpdated}
           onRefresh={onRefresh}
           onError={setError}
@@ -1023,6 +1062,7 @@ export function BoardPage({
           prompts={prompts}
           tokens={tokens}
           templates={templates}
+          onRoomUpdated={onRoomUpdated}
           onRoomV2Updated={handleRoomV2Updated}
           onRefresh={onRefresh}
           onError={setError}
@@ -1215,9 +1255,20 @@ export function BoardPage({
         </div>
       )}
 
+      {/* Aviso de bloqueio fora do turno no Combate para Jogadores */}
+      {!isGm && room.mode === 'modo_b' && combatActionBlocked && (
+        <div className="flex items-center gap-2 rounded-xl border border-red-500/45 bg-red-500/10 px-3.5 py-2 text-xs font-semibold text-red-200">
+          <Lock className="h-3.5 w-3.5 shrink-0 text-red-400" />
+          <span>{combatActionBlockedReason}</span>
+        </div>
+      )}
+
       {/* HUD Pessoal do Jogador (ou Mestre-Jogador) */}
       <PlayerDockHud
         creds={creds}
+        isGm={isGm}
+        combatActionBlocked={combatActionBlocked}
+        combatActionBlockedReason={combatActionBlockedReason}
         character={myCharacter}
         myToken={myToken}
         myTokenV2={myTokenV2}
@@ -1315,6 +1366,8 @@ export function BoardPage({
               canShowStandArt={canShowStandArt}
               canInspectToken={canInspectToken}
               canMoveSelected={canMoveSelected}
+              combatActionBlocked={combatActionBlocked}
+              combatActionBlockedReason={combatActionBlockedReason}
               onSelectId={handleSelectId}
               onSetMoveArmed={setMoveArmed}
               onSetStandMoveArmed={setStandMoveArmed}
@@ -1363,6 +1416,8 @@ export function BoardPage({
             tokens={tokens}
             selectedTokenId={selectedToken?.id ?? null}
             activeSecretPreps={myActiveSecretPreps}
+            actionBlocked={combatActionBlocked}
+            actionBlockedReason={combatActionBlockedReason}
             initialTab={composerTab}
             preselectedPrepId={preselectedPrepId}
             onClearPreselectedPrep={() => setPreselectedPrepId(null)}

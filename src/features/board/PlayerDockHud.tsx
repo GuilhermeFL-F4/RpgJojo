@@ -29,6 +29,9 @@ import { getInitialProjectedStandPos } from '../../lib/rules/zones';
 
 interface PlayerDockHudProps {
   creds: SessionCreds;
+  isGm?: boolean;
+  combatActionBlocked?: boolean;
+  combatActionBlockedReason?: string;
   character: Character | null;
   myToken: SceneToken | null;
   myTokenV2: SceneTokenV2 | null;
@@ -48,6 +51,9 @@ interface PlayerDockHudProps {
 
 export function PlayerDockHud({
   creds,
+  isGm = false,
+  combatActionBlocked = false,
+  combatActionBlockedReason,
   character,
   myToken,
   myTokenV2,
@@ -76,6 +82,9 @@ export function PlayerDockHud({
     return null;
   }
 
+  const hideStandForViewer = !isGm && Boolean(character.optional_data?.stand_hidden_from_owner);
+  const actionsLocked = !isGm && combatActionBlocked;
+
   const health = getHealthLabel(character.wounds);
   const woundPenalty = getWoundPenalty(character.wounds);
   const activeConditions = conditions.filter(
@@ -94,7 +103,7 @@ export function PlayerDockHud({
   const activePreps = myPreps.filter((p) => p.status === 'active');
 
   async function handleStandState(summoned: boolean, projected: boolean) {
-    if (busy || !myToken || !character) return;
+    if (busy || !myToken || !character || actionsLocked) return;
     setBusy('stand');
     try {
       const maxZone = (character.core_data.max_zone || 'colado') as ZoneKey;
@@ -122,7 +131,7 @@ export function PlayerDockHud({
   }
 
   async function handleDropItem(index: number) {
-    if (busy) return;
+    if (busy || actionsLocked) return;
     setBusy(`drop_${index}`);
     try {
       await api.pickupOrDropItem(creds, {
@@ -179,9 +188,11 @@ export function PlayerDockHud({
               <p className="text-xs font-black text-zinc-100">
                 {character.core_data.char_name || 'Meu Personagem'}
               </p>
-              <p className="text-[10px] text-purple-300">
-                {character.core_data.stand_name || 'Sem Stand definido'}
-              </p>
+              {!hideStandForViewer && (
+                <p className="text-[10px] text-purple-300">
+                  {character.core_data.stand_name || 'Sem Stand definido'}
+                </p>
+              )}
             </div>
 
             {/* Caixas de Ferimento */}
@@ -235,13 +246,17 @@ export function PlayerDockHud({
               {character.kakugo >= 1 && rulesConfig.kakugo_sacrifice_enabled && (
                 <button
                   type="button"
-                  disabled={busy !== null}
+                  disabled={busy !== null || actionsLocked}
                   onClick={() => {
                     setKakugoReason('');
                     setKakugoModalMode('sacrifice_action');
                   }}
-                  className="rounded-md border border-purple-400/50 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-semibold text-purple-200 hover:border-amber-400 hover:text-amber-300"
-                  title="Gastar 1 Kakugo + 1 Leve para Ação de Sacrifício"
+                  className="rounded-md border border-purple-400/50 bg-zinc-950 px-1.5 py-0.5 text-[10px] font-semibold text-purple-200 hover:border-amber-400 hover:text-amber-300 disabled:opacity-40"
+                  title={
+                    actionsLocked
+                      ? combatActionBlockedReason || 'Aguarde seu turno'
+                      : 'Gastar 1 Kakugo + 1 Leve para Ação de Sacrifício'
+                  }
                 >
                   Sacrifício
                 </button>
@@ -267,13 +282,16 @@ export function PlayerDockHud({
 
           {/* Controles rápidos: Stand, Bolso, Preparações Secretas */}
           <div className="flex flex-wrap items-center gap-1.5">
-            {myToken && myTokenV2 && (
-              <div className="inline-flex items-center gap-1 rounded-xl border border-purple-500/30 bg-zinc-950 p-1 text-[11px]">
+            {myToken && myTokenV2 && !hideStandForViewer && (
+              <div
+                className="inline-flex items-center gap-1 rounded-xl border border-purple-500/30 bg-zinc-950 p-1 text-[11px]"
+                title={actionsLocked ? combatActionBlockedReason : undefined}
+              >
                 <button
                   type="button"
-                  disabled={busy !== null}
+                  disabled={busy !== null || actionsLocked}
                   onClick={() => void handleStandState(!myTokenV2.stand_summoned, false)}
-                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-semibold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 font-semibold transition disabled:opacity-40 ${
                     myTokenV2.stand_summoned
                       ? 'bg-purple-500 text-white'
                       : 'text-zinc-300 hover:text-purple-200'
@@ -286,9 +304,9 @@ export function PlayerDockHud({
                   <>
                     <button
                       type="button"
-                      disabled={busy !== null}
+                      disabled={busy !== null || actionsLocked}
                       onClick={() => void handleStandState(true, !myTokenV2.stand_projected)}
-                      className={`rounded-lg px-2 py-0.5 font-semibold transition ${
+                      className={`rounded-lg px-2 py-0.5 font-semibold transition disabled:opacity-40 ${
                         myTokenV2.stand_projected
                           ? 'bg-sky-500/25 text-sky-200'
                           : 'text-zinc-400 hover:text-zinc-100'
@@ -299,8 +317,9 @@ export function PlayerDockHud({
                     {myTokenV2.stand_projected && (
                       <button
                         type="button"
+                        disabled={actionsLocked}
                         onClick={onToggleStandMoveArm}
-                        className={`rounded-lg px-2 py-0.5 font-bold transition ${
+                        className={`rounded-lg px-2 py-0.5 font-bold transition disabled:opacity-40 ${
                           standMoveArmed
                             ? 'bg-amber-400 text-zinc-950'
                             : 'border border-purple-400/40 text-purple-200 hover:bg-purple-500/20'
@@ -415,10 +434,14 @@ export function PlayerDockHud({
                     </div>
                     <button
                       type="button"
-                      disabled={busy !== null}
+                      disabled={busy !== null || actionsLocked}
                       onClick={() => void handleDropItem(idx)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] font-semibold text-zinc-300 hover:border-amber-400 hover:text-amber-300"
-                      title="Colocar este item no mapa na sua posição"
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-700 bg-zinc-950 px-2 py-0.5 text-[10px] font-semibold text-zinc-300 hover:border-amber-400 hover:text-amber-300 disabled:opacity-40"
+                      title={
+                        actionsLocked
+                          ? combatActionBlockedReason || 'Aguarde seu turno'
+                          : 'Colocar este item no mapa na sua posição'
+                      }
                     >
                       <PackageOpen className="h-3 w-3" />
                       Largar

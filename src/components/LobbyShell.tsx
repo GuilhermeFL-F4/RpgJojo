@@ -5,6 +5,7 @@ import {
   Copy,
   Crown,
   Eye,
+  EyeOff,
   HeartPulse,
   LayoutPanelLeft,
   Loader2,
@@ -942,6 +943,12 @@ export function LobbyShell() {
           <span className="rounded-full border border-purple-500/30 bg-purple-500/10 px-2 py-0.5 text-[11px] font-semibold text-purple-300">
             Kakugo: {ch.kakugo}/{rulesConfig.kakugo_max}
           </span>
+          {Boolean(ch.optional_data?.stand_hidden_from_owner) && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-purple-400/50 bg-purple-500/15 px-2 py-0.5 text-[10px] font-bold text-purple-200">
+              <EyeOff className="h-3 w-3" />
+              Stand Oculto
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-1">

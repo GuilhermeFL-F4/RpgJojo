@@ -6,6 +6,8 @@ import {
   BookOpen,
   CheckCircle2,
   ClipboardPaste,
+  Eye,
+  EyeOff,
   Flame,
   ImagePlus,
   Loader2,
@@ -109,6 +111,17 @@ const STAND_FIELDS: ReadonlyArray<{ key: StandStatKey; label: string }> = [
   { key: 'precisao', label: 'Precisão' },
   { key: 'potencial', label: 'Potencial' },
 ];
+
+const STAND_ONLY_OPTIONAL_FIELDS: ReadonlySet<string> = new Set([
+  'stand_art_url',
+  'musical_reference',
+  'stand_cry',
+  'trigger',
+  'limits',
+  'tactical_applications',
+  'sub_stand',
+  'stand_hidden_from_owner',
+]);
 
 const LOCK_LABELS: Record<LockStatus, string> = {
   draft: 'Rascunho',
@@ -245,6 +258,10 @@ export function CharacterSheet({
   const [kakugoReason, setKakugoReason] = useState('');
   const [isAdjustingKakugo, setIsAdjustingKakugo] = useState(false);
   const [isChangingLock, setIsChangingLock] = useState(false);
+  const [isTogglingStandHidden, setIsTogglingStandHidden] = useState(false);
+
+  const standHiddenFromOwner = Boolean(character.optional_data?.stand_hidden_from_owner);
+  const hideStandForViewer = !isGm && standHiddenFromOwner;
 
   const [isSaving, setIsSaving] = useState(false);
   const [savingMediaKey, setSavingMediaKey] = useState<'portrait_url' | 'stand_art_url' | null>(
@@ -547,24 +564,26 @@ export function CharacterSheet({
 
     assignCore('char_name', coreDraft.char_name.trim(), baselineCore.char_name);
     assignCore('human_stats', coreDraft.human_stats, baselineCore.human_stats);
-    assignCore('stand_name', coreDraft.stand_name.trim(), baselineCore.stand_name);
-    assignCore('morphology', coreDraft.morphology.trim(), baselineCore.morphology);
     assignCore('era', coreDraft.era.trim(), baselineCore.era);
-    assignCore('max_zone', coreDraft.max_zone, baselineCore.max_zone);
-    assignCore('reflex_damage', coreDraft.reflex_damage, baselineCore.reflex_damage);
-    assignCore('stats', coreDraft.stats, baselineCore.stats);
-    assignCore('stat_anchors', coreDraft.stat_anchors, baselineCore.stat_anchors);
-    assignCore('base_damage', getBaseDamage(coreDraft.stats.poder), baselineCore.base_damage);
-    assignCore(
-      'main_ability_name',
-      coreDraft.main_ability_name.trim(),
-      baselineCore.main_ability_name,
-    );
-    assignCore(
-      'main_ability_summary',
-      coreDraft.main_ability_summary.trim(),
-      baselineCore.main_ability_summary,
-    );
+    if (!hideStandForViewer) {
+      assignCore('stand_name', coreDraft.stand_name.trim(), baselineCore.stand_name);
+      assignCore('morphology', coreDraft.morphology.trim(), baselineCore.morphology);
+      assignCore('max_zone', coreDraft.max_zone, baselineCore.max_zone);
+      assignCore('reflex_damage', coreDraft.reflex_damage, baselineCore.reflex_damage);
+      assignCore('stats', coreDraft.stats, baselineCore.stats);
+      assignCore('stat_anchors', coreDraft.stat_anchors, baselineCore.stat_anchors);
+      assignCore('base_damage', getBaseDamage(coreDraft.stats.poder), baselineCore.base_damage);
+      assignCore(
+        'main_ability_name',
+        coreDraft.main_ability_name.trim(),
+        baselineCore.main_ability_name,
+      );
+      assignCore(
+        'main_ability_summary',
+        coreDraft.main_ability_summary.trim(),
+        baselineCore.main_ability_summary,
+      );
+    }
 
     if (hasCore) {
       patch.core_data = corePatch;
@@ -577,6 +596,8 @@ export function CharacterSheet({
     );
 
     for (const key of allOptKeys) {
+      if (hideStandForViewer && STAND_ONLY_OPTIONAL_FIELDS.has(key)) continue;
+      if (!isGm && key === 'stand_hidden_from_owner') continue;
       if (!allow(key)) continue;
       const nextVal = optionalDraft[key];
       const prevVal = baselineOptional[key];
@@ -692,6 +713,49 @@ export function CharacterSheet({
     }
   }
 
+  async function handleToggleStandHiddenForOwner() {
+    if (!isGm || isTogglingStandHidden) return;
+    const nextHidden = !standHiddenFromOwner;
+    setIsTogglingStandHidden(true);
+    setFeedback(null);
+    try {
+      let updated = await api.saveCharacter(
+        creds,
+        character.participant_id,
+        { optional_data: { stand_hidden_from_owner: nextHidden } },
+        false,
+      );
+      if (nextHidden) {
+        // Também oculta o Stand no card de inspeção para outros jogadores não darem spoiler
+        try {
+          updated = await api.gmSetCharacterVisibility(creds, character.id, {
+            show_stand_name: false,
+            show_stand_art: false,
+            show_stand_stats: false,
+            show_ability: false,
+          });
+        } catch {
+          // Mantém o salvamento principal mesmo se visibilidade falhar
+        }
+      }
+      setOptionalDraft((prev) => ({ ...prev, stand_hidden_from_owner: nextHidden }));
+      onSaved(updated);
+      setFeedback({
+        tone: 'ok',
+        text: nextHidden
+          ? 'Stand ocultado na ficha do jogador. Você continua vendo e editando tudo normalmente.'
+          : 'Stand revelado na ficha do jogador!',
+      });
+    } catch (err) {
+      setFeedback({
+        tone: 'error',
+        text: err instanceof Error ? err.message : 'Erro ao alterar visibilidade do Stand na ficha.',
+      });
+    } finally {
+      setIsTogglingStandHidden(false);
+    }
+  }
+
   async function handleGmKakugoDelta(delta: number) {
     if (!canGrant || isAdjustingKakugo) return;
     setIsAdjustingKakugo(true);
@@ -786,18 +850,22 @@ export function CharacterSheet({
                   </span>
                 )}
               </div>
-              <p className="text-xs text-zinc-400">
-                Stand:{' '}
-                <strong className="text-amber-300">
-                  {coreDraft.stand_name || 'Ainda não definido'}
-                </strong>
-                {coreDraft.morphology ? ` • ${coreDraft.morphology}` : ''}
-              </p>
+              {!hideStandForViewer ? (
+                <p className="text-xs text-zinc-400">
+                  Stand:{' '}
+                  <strong className="text-amber-300">
+                    {coreDraft.stand_name || 'Ainda não definido'}
+                  </strong>
+                  {coreDraft.morphology ? ` • ${coreDraft.morphology}` : ''}
+                </p>
+              ) : (
+                <p className="text-xs text-zinc-500">Ficha de Personagem</p>
+              )}
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {canEditAnyCore && (
+            {canEditAnyCore && !hideStandForViewer && (
               <button
                 type="button"
                 onClick={() => setShowImporter(true)}
@@ -834,7 +902,7 @@ export function CharacterSheet({
               Salvar Alterações
             </button>
 
-            {isOwner && character.lock_status !== 'locked' && (
+            {isOwner && !hideStandForViewer && character.lock_status !== 'locked' && (
               <button
                 type="button"
                 onClick={() => void handleSave(true)}
@@ -848,29 +916,62 @@ export function CharacterSheet({
           </div>
         </div>
 
-        {/* Controles rápidos de trava (exclusivo Mestre) */}
+        {/* Controles rápidos de trava e visibilidade do Stand (exclusivo Mestre) */}
         {isGm && (
-          <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-zinc-800 pt-3">
-            <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              <Shield className="h-3.5 w-3.5 text-amber-400" />
-              Trava da ficha:
-            </span>
-            {(['draft', 'unlocked', 'locked'] as const).map((status) => (
-              <button
-                key={status}
-                type="button"
-                disabled={isChangingLock || character.lock_status === status}
-                onClick={() => void handleGmLockChange(status)}
-                className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                  character.lock_status === status
-                    ? LOCK_STYLES[status]
-                    : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
-                }`}
-              >
-                {LOCK_LABELS[status]}
-              </button>
-            ))}
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                <Shield className="h-3.5 w-3.5 text-amber-400" />
+                Trava da ficha:
+              </span>
+              {(['draft', 'unlocked', 'locked'] as const).map((status) => (
+                <button
+                  key={status}
+                  type="button"
+                  disabled={isChangingLock || character.lock_status === status}
+                  onClick={() => void handleGmLockChange(status)}
+                  className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                    character.lock_status === status
+                      ? LOCK_STYLES[status]
+                      : 'border-zinc-700 bg-zinc-950 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
+                  }`}
+                >
+                  {LOCK_LABELS[status]}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              disabled={isTogglingStandHidden}
+              onClick={() => void handleToggleStandHiddenForOwner()}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold transition disabled:opacity-50 ${
+                standHiddenFromOwner
+                  ? 'border-purple-400 bg-purple-500/20 text-purple-200 hover:bg-purple-500/30'
+                  : 'border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-purple-400 hover:text-purple-200'
+              }`}
+              title="Oculta todos os campos de Stand na ficha e no HUD deste jogador até você revelar"
+            >
+              {isTogglingStandHidden ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : standHiddenFromOwner ? (
+                <EyeOff className="h-3.5 w-3.5 text-purple-300" />
+              ) : (
+                <Eye className="h-3.5 w-3.5 text-emerald-400" />
+              )}
+              {standHiddenFromOwner
+                ? 'Stand Oculto do Jogador — Revelar'
+                : 'Stand Visível ao Jogador — Ocultar'}
+            </button>
           </div>
+        )}
+
+        {isGm && standHiddenFromOwner && (
+          <p className="mt-3 rounded-xl border border-purple-500/40 bg-purple-500/10 px-3 py-2 text-xs text-purple-100">
+            <strong className="text-purple-300">Stand oculto na ficha do jogador:</strong> você
+            pode preencher e editar todos os dados do Stand abaixo desde já, mas o jogador só verá
+            os dados humanos até você clicar em <strong>Revelar</strong>.
+          </p>
         )}
 
         {/* Aviso de ficha travada para jogador */}
@@ -966,26 +1067,30 @@ export function CharacterSheet({
                     className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-70"
                   />
                 </div>
-                <div className="space-y-1">
-                  <label className="block text-xs text-zinc-400">Nome do Stand *</label>
-                  <input
-                    type="text"
-                    readOnly={!allow('stand_name')}
-                    value={coreDraft.stand_name}
-                    onChange={(e) => updateCore('stand_name', e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-amber-200 focus:border-amber-400 focus:outline-none read-only:opacity-70"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs text-zinc-400">Morfologia / Classe *</label>
-                  <input
-                    type="text"
-                    readOnly={!allow('morphology')}
-                    value={coreDraft.morphology}
-                    onChange={(e) => updateCore('morphology', e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-70"
-                  />
-                </div>
+                {!hideStandForViewer && (
+                  <div className="space-y-1">
+                    <label className="block text-xs text-zinc-400">Nome do Stand *</label>
+                    <input
+                      type="text"
+                      readOnly={!allow('stand_name')}
+                      value={coreDraft.stand_name}
+                      onChange={(e) => updateCore('stand_name', e.target.value)}
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-amber-200 focus:border-amber-400 focus:outline-none read-only:opacity-70"
+                    />
+                  </div>
+                )}
+                {!hideStandForViewer && (
+                  <div className="space-y-1">
+                    <label className="block text-xs text-zinc-400">Morfologia / Classe *</label>
+                    <input
+                      type="text"
+                      readOnly={!allow('morphology')}
+                      value={coreDraft.morphology}
+                      onChange={(e) => updateCore('morphology', e.target.value)}
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-70"
+                    />
+                  </div>
+                )}
                 <div className="space-y-1">
                   <label className="block text-xs text-zinc-400">Era / Parte</label>
                   <input
@@ -996,36 +1101,40 @@ export function CharacterSheet({
                     className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-70"
                   />
                 </div>
-                <div className="space-y-1">
-                  <label className="block text-xs text-zinc-400">Zona Máxima *</label>
-                  <select
-                    disabled={!allow('max_zone')}
-                    value={coreDraft.max_zone}
-                    onChange={(e) => updateCore('max_zone', e.target.value as ZoneKey)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none disabled:opacity-70"
-                  >
-                    {ZONE_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs text-zinc-400">Dano Reflexo *</label>
-                  <select
-                    disabled={!allow('reflex_damage')}
-                    value={coreDraft.reflex_damage}
-                    onChange={(e) => updateCore('reflex_damage', e.target.value as ReflexDamage)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none disabled:opacity-70"
-                  >
-                    {REFLEX_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                {!hideStandForViewer && (
+                  <>
+                    <div className="space-y-1">
+                      <label className="block text-xs text-zinc-400">Zona Máxima *</label>
+                      <select
+                        disabled={!allow('max_zone')}
+                        value={coreDraft.max_zone}
+                        onChange={(e) => updateCore('max_zone', e.target.value as ZoneKey)}
+                        className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none disabled:opacity-70"
+                      >
+                        {ZONE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-xs text-zinc-400">Dano Reflexo *</label>
+                      <select
+                        disabled={!allow('reflex_damage')}
+                        value={coreDraft.reflex_damage}
+                        onChange={(e) => updateCore('reflex_damage', e.target.value as ReflexDamage)}
+                        className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm text-zinc-100 focus:border-amber-400 focus:outline-none disabled:opacity-70"
+                      >
+                        {REFLEX_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  </>
+                )}
               </div>
             </section>
 
@@ -1077,119 +1186,141 @@ export function CharacterSheet({
               )}
             </section>
 
-            {/* 6 Status Oficiais + Âncoras */}
-            <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
-              <h3 className="text-sm font-bold text-zinc-100">Status Oficiais do Stand</h3>
-              <div className="grid gap-2.5 sm:grid-cols-2">
-                {STAND_FIELDS.map((field) => (
-                  <div
-                    key={field.key}
-                    className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <label className="text-xs font-medium text-zinc-300">{field.label}</label>
-                      <select
-                        disabled={!allow('stats')}
-                        value={coreDraft.stats[field.key]}
-                        onChange={(e) => updateStandStat(field.key, e.target.value as RankValue)}
-                        className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-sm font-black text-amber-300 focus:border-amber-400 focus:outline-none disabled:opacity-75"
-                      >
-                        {ALL_RANKS.map((rank) => (
-                          <option key={rank} value={rank}>
-                            {rank}
-                          </option>
-                        ))}
-                      </select>
+            {/* 6 Status Oficiais + Âncoras (oculto se Stand estiver oculto do jogador) */}
+            {!hideStandForViewer && (
+              <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
+                <h3 className="text-sm font-bold text-zinc-100">Status Oficiais do Stand</h3>
+                <div className="grid gap-2.5 sm:grid-cols-2">
+                  {STAND_FIELDS.map((field) => (
+                    <div
+                      key={field.key}
+                      className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/60 p-2.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-medium text-zinc-300">{field.label}</label>
+                        <select
+                          disabled={!allow('stats')}
+                          value={coreDraft.stats[field.key]}
+                          onChange={(e) => updateStandStat(field.key, e.target.value as RankValue)}
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1 font-mono text-sm font-black text-amber-300 focus:border-amber-400 focus:outline-none disabled:opacity-75"
+                        >
+                          {ALL_RANKS.map((rank) => (
+                            <option key={rank} value={rank}>
+                              {rank}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <input
+                        type="text"
+                        readOnly={!allow('stat_anchors')}
+                        placeholder="Âncora narrativa (opcional)"
+                        value={coreDraft.stat_anchors[field.key] ?? ''}
+                        onChange={(e) => updateAnchor(field.key, e.target.value)}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-300 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none read-only:opacity-70"
+                      />
                     </div>
-                    <input
-                      type="text"
-                      readOnly={!allow('stat_anchors')}
-                      placeholder="Âncora narrativa (opcional)"
-                      value={coreDraft.stat_anchors[field.key] ?? ''}
-                      onChange={(e) => updateAnchor(field.key, e.target.value)}
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 px-2.5 py-1 text-[11px] text-zinc-300 placeholder:text-zinc-600 focus:border-amber-400 focus:outline-none read-only:opacity-70"
-                    />
-                  </div>
-                ))}
-              </div>
-            </section>
+                  ))}
+                </div>
+              </section>
+            )}
 
             {/* Habilidade Principal */}
-            <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
-              <h3 className="text-sm font-bold text-zinc-100">Habilidade Principal</h3>
-              <div className="space-y-1">
-                <label className="block text-xs text-zinc-400">Nome da Habilidade</label>
-                <input
-                  type="text"
-                  readOnly={!allow('main_ability_name')}
-                  value={coreDraft.main_ability_name}
-                  onChange={(e) => updateCore('main_ability_name', e.target.value)}
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm font-semibold text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-75"
-                />
-              </div>
-              <div className="space-y-1">
-                <label className="block text-xs text-zinc-400">Resumo / Premissa *</label>
-                <textarea
-                  rows={4}
-                  readOnly={!allow('main_ability_summary')}
-                  value={coreDraft.main_ability_summary}
-                  onChange={(e) => updateCore('main_ability_summary', e.target.value)}
-                  className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs leading-relaxed text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-75"
-                />
-              </div>
-            </section>
+            {!hideStandForViewer && (
+              <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
+                <h3 className="text-sm font-bold text-zinc-100">Habilidade Principal</h3>
+                <div className="space-y-1">
+                  <label className="block text-xs text-zinc-400">Nome da Habilidade</label>
+                  <input
+                    type="text"
+                    readOnly={!allow('main_ability_name')}
+                    value={coreDraft.main_ability_name}
+                    onChange={(e) => updateCore('main_ability_name', e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm font-semibold text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="block text-xs text-zinc-400">Resumo / Premissa *</label>
+                  <textarea
+                    rows={4}
+                    readOnly={!allow('main_ability_summary')}
+                    value={coreDraft.main_ability_summary}
+                    onChange={(e) => updateCore('main_ability_summary', e.target.value)}
+                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs leading-relaxed text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                  />
+                </div>
+              </section>
+            )}
           </div>
 
           {/* Coluna lateral: Radar + Imagens + Kakugo */}
           <div className="space-y-4">
             <section className="rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
-              <p className="mb-1 text-center text-[11px] font-semibold uppercase tracking-widest text-zinc-400">
-                Hexágono de Status
-              </p>
-              <StandRadarChart stats={coreDraft.stats} anchors={coreDraft.stat_anchors} />
-              <div className="mt-3 space-y-2 border-t border-zinc-800 pt-3">
-                <div className="grid grid-cols-2 gap-2">
+              {!hideStandForViewer && (
+                <>
+                  <p className="mb-1 text-center text-[11px] font-semibold uppercase tracking-widest text-zinc-400">
+                    Hexágono de Status
+                  </p>
+                  <StandRadarChart stats={coreDraft.stats} anchors={coreDraft.stat_anchors} />
+                </>
+              )}
+              <div
+                className={`space-y-2 ${
+                  !hideStandForViewer ? 'mt-3 border-t border-zinc-800 pt-3' : ''
+                }`}
+              >
+                <div className={hideStandForViewer ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}>
                   <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
                     {portraitUrl ? (
                       <img
                         src={portraitUrl}
                         alt={coreDraft.char_name || 'Retrato'}
-                        className="h-24 w-full object-cover object-top"
+                        className={`${hideStandForViewer ? 'h-48' : 'h-24'} w-full object-cover object-top`}
                       />
                     ) : (
-                      <div className="flex h-24 items-center justify-center px-2 text-center text-[10px] text-zinc-600">
-                        Sem imagem do usuário
+                      <div
+                        className={`flex ${hideStandForViewer ? 'h-36' : 'h-24'} items-center justify-center px-2 text-center text-[10px] text-zinc-600`}
+                      >
+                        Sem imagem do personagem
                       </div>
                     )}
                     <p className="border-t border-zinc-800 py-1 text-center text-[10px] font-semibold text-zinc-400">
-                      Usuário
+                      {hideStandForViewer ? 'Personagem' : 'Usuário'}
                     </p>
                   </div>
-                  <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
-                    {standArtUrl ? (
-                      <img
-                        src={standArtUrl}
-                        alt={coreDraft.stand_name || 'Stand'}
-                        className="h-24 w-full object-contain p-1"
-                      />
-                    ) : (
-                      <div className="flex h-24 items-center justify-center px-2 text-center text-[10px] text-zinc-600">
-                        Sem imagem do Stand
-                      </div>
-                    )}
-                    <p className="border-t border-zinc-800 py-1 text-center text-[10px] font-semibold text-amber-300/90">
-                      Stand
-                    </p>
-                  </div>
+                  {!hideStandForViewer && (
+                    <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
+                      {standArtUrl ? (
+                        <img
+                          src={standArtUrl}
+                          alt={coreDraft.stand_name || 'Stand'}
+                          className="h-24 w-full object-contain p-1"
+                        />
+                      ) : (
+                        <div className="flex h-24 items-center justify-center px-2 text-center text-[10px] text-zinc-600">
+                          Sem imagem do Stand
+                        </div>
+                      )}
+                      <p className="border-t border-zinc-800 py-1 text-center text-[10px] font-semibold text-amber-300/90">
+                        Stand
+                      </p>
+                    </div>
+                  )}
                 </div>
-                {(allow('portrait_url') || allow('stand_art_url')) && (
+                {(allow('portrait_url') || (!hideStandForViewer && allow('stand_art_url'))) && (
                   <button
                     type="button"
                     onClick={() => setTab('details')}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-[11px] font-semibold text-zinc-300 transition hover:border-amber-400 hover:text-amber-300"
                   >
                     <ImagePlus className="h-3.5 w-3.5" />
-                    {portraitUrl || standArtUrl ? 'Alterar imagens' : 'Adicionar imagens'}
+                    {hideStandForViewer
+                      ? portraitUrl
+                        ? 'Alterar imagem'
+                        : 'Adicionar imagem'
+                      : portraitUrl || standArtUrl
+                        ? 'Alterar imagens'
+                        : 'Adicionar imagens'}
                   </button>
                 )}
               </div>
@@ -1299,7 +1430,7 @@ export function CharacterSheet({
             wounds={woundsDraft}
             onChange={setWoundsDraft}
             availableKakugo={character.kakugo}
-            powerRank={coreDraft.stats.poder}
+            powerRank={hideStandForViewer ? undefined : coreDraft.stats.poder}
             rulesConfig={cfg}
             readOnly={!canEditDynamic}
           />
@@ -1418,7 +1549,7 @@ export function CharacterSheet({
               )}
             </div>
 
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className={hideStandForViewer ? 'grid gap-3' : 'grid gap-3 sm:grid-cols-2'}>
               <ImageUploadField
                 label="Imagem do Personagem"
                 hint="WebP até 3 MB"
@@ -1429,16 +1560,18 @@ export function CharacterSheet({
                 disabled={!allow('portrait_url') || savingMediaKey === 'portrait_url'}
                 onChange={(url) => void handleMediaChange('portrait_url', url)}
               />
-              <ImageUploadField
-                label="Imagem do Stand"
-                hint="WebP até 3 MB"
-                value={standArtUrl}
-                roomId={character.room_id}
-                folder="stands"
-                kind="stand"
-                disabled={!allow('stand_art_url') || savingMediaKey === 'stand_art_url'}
-                onChange={(url) => void handleMediaChange('stand_art_url', url)}
-              />
+              {!hideStandForViewer && (
+                <ImageUploadField
+                  label="Imagem do Stand"
+                  hint="WebP até 3 MB"
+                  value={standArtUrl}
+                  roomId={character.room_id}
+                  folder="stands"
+                  kind="stand"
+                  disabled={!allow('stand_art_url') || savingMediaKey === 'stand_art_url'}
+                  onChange={(url) => void handleMediaChange('stand_art_url', url)}
+                />
+              )}
             </div>
 
             <div className="grid gap-3 sm:grid-cols-2">
@@ -1467,194 +1600,204 @@ export function CharacterSheet({
 
           {/* Extras narrativos & mecânicos */}
           <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
-            <h3 className="text-sm font-bold text-zinc-100">Perfil & Regras do Stand</h3>
+            <h3 className="text-sm font-bold text-zinc-100">
+              {hideStandForViewer ? 'Perfil do Personagem' : 'Perfil & Regras do Stand'}
+            </h3>
             <div className="grid gap-3 sm:grid-cols-2">
               {(
                 [
-                  { key: 'age', label: 'Idade' },
-                  { key: 'occupation', label: 'Ocupação' },
-                  { key: 'musical_reference', label: 'Referência Musical' },
-                  { key: 'stand_cry', label: 'Stand Cry' },
-                  { key: 'mannerism', label: 'Maneirismo' },
-                  { key: 'edge_asset', label: 'Trunfo Prático' },
-                  { key: 'goal_secret', label: 'Objetivo / Segredo' },
-                  { key: 'contacts', label: 'Contatos / Aliados' },
+                  { key: 'age', label: 'Idade', standOnly: false },
+                  { key: 'occupation', label: 'Ocupação', standOnly: false },
+                  { key: 'musical_reference', label: 'Referência Musical', standOnly: true },
+                  { key: 'stand_cry', label: 'Stand Cry', standOnly: true },
+                  { key: 'mannerism', label: 'Maneirismo', standOnly: false },
+                  { key: 'edge_asset', label: 'Trunfo Prático', standOnly: false },
+                  { key: 'goal_secret', label: 'Objetivo / Segredo', standOnly: false },
+                  { key: 'contacts', label: 'Contatos / Aliados', standOnly: false },
                 ] as const
-              ).map((field) => (
-                <div key={field.key} className="space-y-1">
-                  <label className="block text-xs text-zinc-400">{field.label}</label>
-                  <input
-                    type="text"
-                    readOnly={!allow(field.key)}
-                    value={typeof optionalDraft[field.key] === 'string' ? (optionalDraft[field.key] as string) : ''}
-                    onChange={(e) => updateOptional(field.key, e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-70"
-                  />
-                </div>
-              ))}
-            </div>
-
-            <div className="grid gap-3 sm:grid-cols-2">
-              {(
-                [
-                  { key: 'trigger', label: 'Gatilho de Ativação' },
-                  { key: 'limits', label: 'Limites & Restrições' },
-                  { key: 'user_profile', label: 'Perfil do Usuário' },
-                  { key: 'soul_essence', label: 'Essência da Alma' },
-                  { key: 'tragic_flaw', label: 'Falha Trágica' },
-                ] as const
-              ).map((field) => (
-                <div key={field.key} className="space-y-1">
-                  <label className="block text-xs text-zinc-400">{field.label}</label>
-                  <textarea
-                    rows={2}
-                    readOnly={!allow(field.key)}
-                    value={typeof optionalDraft[field.key] === 'string' ? (optionalDraft[field.key] as string) : ''}
-                    onChange={(e) => updateOptional(field.key, e.target.value)}
-                    className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-70"
-                  />
-                </div>
-              ))}
-            </div>
-          </section>
-
-          {/* Aplicações Táticas */}
-          <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-zinc-100">Aplicações Táticas</h3>
-              {allow('tactical_applications') && (
-                <button
-                  type="button"
-                  onClick={addTacticalApp}
-                  className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition hover:border-amber-400 hover:text-amber-300"
-                >
-                  <Plus className="h-3 w-3" />
-                  Adicionar
-                </button>
-              )}
-            </div>
-
-            {(optionalDraft.tactical_applications ?? []).length === 0 ? (
-              <p className="text-xs text-zinc-500">Nenhuma aplicação tática registada.</p>
-            ) : (
-              <div className="space-y-2">
-                {(optionalDraft.tactical_applications ?? []).map((app, idx) => (
-                  <div
-                    key={idx}
-                    className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
-                  >
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        readOnly={!allow('tactical_applications')}
-                        placeholder="Título"
-                        value={app.title}
-                        onChange={(e) => updateTacticalApp(idx, { title: e.target.value })}
-                        className="flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-75"
-                      />
-                      {allow('tactical_applications') && (
-                        <button
-                          type="button"
-                          onClick={() => removeTacticalApp(idx)}
-                          className="rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-red-500/40 hover:text-red-300"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                    <textarea
-                      rows={2}
-                      readOnly={!allow('tactical_applications')}
-                      placeholder="Descrição"
-                      value={app.description}
-                      onChange={(e) => updateTacticalApp(idx, { description: e.target.value })}
-                      className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+              )
+                .filter((f) => !hideStandForViewer || !f.standOnly)
+                .map((field) => (
+                  <div key={field.key} className="space-y-1">
+                    <label className="block text-xs text-zinc-400">{field.label}</label>
+                    <input
+                      type="text"
+                      readOnly={!allow(field.key)}
+                      value={typeof optionalDraft[field.key] === 'string' ? (optionalDraft[field.key] as string) : ''}
+                      onChange={(e) => updateOptional(field.key, e.target.value)}
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-70"
                     />
                   </div>
                 ))}
-              </div>
-            )}
-          </section>
-
-          {/* Sub-Stand / Atos / Requiem */}
-          <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-zinc-100">Sub-Stand / Atos / Evolução</h3>
-              {allow('sub_stand') && (
-                optionalDraft.sub_stand ? (
-                  <button
-                    type="button"
-                    onClick={() => updateOptional('sub_stand', null)}
-                    className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-400 hover:border-red-500/40 hover:text-red-300"
-                  >
-                    Remover
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => updateOptional('sub_stand', { name: '', summary: '' })}
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 hover:border-amber-400 hover:text-amber-300"
-                  >
-                    <Plus className="h-3 w-3" />
-                    Adicionar Sub-Stand
-                  </button>
-                )
-              )}
             </div>
 
-            {!optionalDraft.sub_stand ? (
-              <p className="text-xs text-zinc-500">Nenhum Sub-Stand configurado.</p>
-            ) : (
-              <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
-                <div className="grid gap-3 sm:grid-cols-2">
-                  <input
-                    type="text"
-                    readOnly={!allow('sub_stand')}
-                    placeholder="Nome do Sub-Stand"
-                    value={optionalDraft.sub_stand.name}
-                    onChange={(e) => updateSubStand({ name: e.target.value })}
-                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-75"
-                  />
-                  <input
-                    type="text"
-                    readOnly={!allow('sub_stand')}
-                    placeholder="Tipo (ex.: Ato 2, Sub-Stand, Requiem)"
-                    value={optionalDraft.sub_stand.kind ?? ''}
-                    onChange={(e) => updateSubStand({ kind: e.target.value })}
-                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-75"
-                  />
-                </div>
-                <textarea
-                  rows={3}
-                  readOnly={!allow('sub_stand')}
-                  placeholder="Resumo do Sub-Stand"
-                  value={optionalDraft.sub_stand.summary}
-                  onChange={(e) => updateSubStand({ summary: e.target.value })}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-75"
-                />
-                <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
-                  {STAND_FIELDS.map((field) => (
-                    <div key={field.key} className="space-y-1">
-                      <label className="block text-[10px] text-zinc-500">{field.label}</label>
-                      <select
-                        disabled={!allow('sub_stand')}
-                        value={optionalDraft.sub_stand?.stats?.[field.key] ?? ''}
-                        onChange={(e) => updateSubStandStat(field.key, e.target.value)}
-                        className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs text-amber-300 focus:border-amber-400 focus:outline-none disabled:opacity-70"
-                      >
-                        <option value="">—</option>
-                        {ALL_RANKS.map((rank) => (
-                          <option key={rank} value={rank}>
-                            {rank}
-                          </option>
-                        ))}
-                      </select>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {(
+                [
+                  { key: 'trigger', label: 'Gatilho de Ativação', standOnly: true },
+                  { key: 'limits', label: 'Limites & Restrições', standOnly: true },
+                  { key: 'user_profile', label: 'Perfil do Usuário', standOnly: false },
+                  { key: 'soul_essence', label: 'Essência da Alma', standOnly: false },
+                  { key: 'tragic_flaw', label: 'Falha Trágica', standOnly: false },
+                ] as const
+              )
+                .filter((f) => !hideStandForViewer || !f.standOnly)
+                .map((field) => (
+                  <div key={field.key} className="space-y-1">
+                    <label className="block text-xs text-zinc-400">{field.label}</label>
+                    <textarea
+                      rows={2}
+                      readOnly={!allow(field.key)}
+                      value={typeof optionalDraft[field.key] === 'string' ? (optionalDraft[field.key] as string) : ''}
+                      onChange={(e) => updateOptional(field.key, e.target.value)}
+                      className="w-full rounded-xl border border-zinc-700 bg-zinc-950 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-70"
+                    />
+                  </div>
+                ))}
+            </div>
+          </section>
+
+          {/* Aplicações Táticas (Stand) */}
+          {!hideStandForViewer && (
+            <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-zinc-100">Aplicações Táticas</h3>
+                {allow('tactical_applications') && (
+                  <button
+                    type="button"
+                    onClick={addTacticalApp}
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 transition hover:border-amber-400 hover:text-amber-300"
+                  >
+                    <Plus className="h-3 w-3" />
+                    Adicionar
+                  </button>
+                )}
+              </div>
+
+              {(optionalDraft.tactical_applications ?? []).length === 0 ? (
+                <p className="text-xs text-zinc-500">Nenhuma aplicação tática registada.</p>
+              ) : (
+                <div className="space-y-2">
+                  {(optionalDraft.tactical_applications ?? []).map((app, idx) => (
+                    <div
+                      key={idx}
+                      className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3"
+                    >
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly={!allow('tactical_applications')}
+                          placeholder="Título"
+                          value={app.title}
+                          onChange={(e) => updateTacticalApp(idx, { title: e.target.value })}
+                          className="flex-1 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                        />
+                        {allow('tactical_applications') && (
+                          <button
+                            type="button"
+                            onClick={() => removeTacticalApp(idx)}
+                            className="rounded-lg border border-zinc-800 bg-zinc-900 p-1.5 text-zinc-400 hover:border-red-500/40 hover:text-red-300"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+                      <textarea
+                        rows={2}
+                        readOnly={!allow('tactical_applications')}
+                        placeholder="Descrição"
+                        value={app.description}
+                        onChange={(e) => updateTacticalApp(idx, { description: e.target.value })}
+                        className="w-full rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-300 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                      />
                     </div>
                   ))}
                 </div>
+              )}
+            </section>
+          )}
+
+          {/* Sub-Stand / Atos / Requiem */}
+          {!hideStandForViewer && (
+            <section className="space-y-3 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
+              <div className="flex items-center justify-between">
+                <h3 className="text-sm font-bold text-zinc-100">Sub-Stand / Atos / Evolução</h3>
+                {allow('sub_stand') && (
+                  optionalDraft.sub_stand ? (
+                    <button
+                      type="button"
+                      onClick={() => updateOptional('sub_stand', null)}
+                      className="rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] text-zinc-400 hover:border-red-500/40 hover:text-red-300"
+                    >
+                      Remover
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => updateOptional('sub_stand', { name: '', summary: '' })}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-950 px-2.5 py-1 text-[11px] font-semibold text-zinc-300 hover:border-amber-400 hover:text-amber-300"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Adicionar Sub-Stand
+                    </button>
+                  )
+                )}
               </div>
-            )}
-          </section>
+
+              {!optionalDraft.sub_stand ? (
+                <p className="text-xs text-zinc-500">Nenhum Sub-Stand configurado.</p>
+              ) : (
+                <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-950/60 p-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      readOnly={!allow('sub_stand')}
+                      placeholder="Nome do Sub-Stand"
+                      value={optionalDraft.sub_stand.name}
+                      onChange={(e) => updateSubStand({ name: e.target.value })}
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-100 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                    />
+                    <input
+                      type="text"
+                      readOnly={!allow('sub_stand')}
+                      placeholder="Tipo (ex.: Ato 2, Sub-Stand, Requiem)"
+                      value={optionalDraft.sub_stand.kind ?? ''}
+                      onChange={(e) => updateSubStand({ kind: e.target.value })}
+                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                    />
+                  </div>
+                  <textarea
+                    rows={3}
+                    readOnly={!allow('sub_stand')}
+                    placeholder="Resumo do Sub-Stand"
+                    value={optionalDraft.sub_stand.summary}
+                    onChange={(e) => updateSubStand({ summary: e.target.value })}
+                    className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-200 focus:border-amber-400 focus:outline-none read-only:opacity-75"
+                  />
+                  <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                    {STAND_FIELDS.map((field) => (
+                      <div key={field.key} className="space-y-1">
+                        <label className="block text-[10px] text-zinc-500">{field.label}</label>
+                        <select
+                          disabled={!allow('sub_stand')}
+                          value={optionalDraft.sub_stand?.stats?.[field.key] ?? ''}
+                          onChange={(e) => updateSubStandStat(field.key, e.target.value)}
+                          className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-1.5 py-1 font-mono text-xs text-amber-300 focus:border-amber-400 focus:outline-none disabled:opacity-70"
+                        >
+                          <option value="">—</option>
+                          {ALL_RANKS.map((rank) => (
+                            <option key={rank} value={rank}>
+                              {rank}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </section>
+          )}
         </div>
       )}
     </div>

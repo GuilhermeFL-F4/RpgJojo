@@ -86,6 +86,8 @@ interface MapCanvasProps {
   canShowStandArt: (tok: SceneToken) => boolean;
   canInspectToken: (tok: SceneToken) => boolean;
   canMoveSelected: boolean;
+  combatActionBlocked?: boolean;
+  combatActionBlockedReason?: string;
   onSelectId: (id: string | null) => void;
   onSetMoveArmed: (armed: boolean) => void;
   onSetStandMoveArmed: (armed: boolean) => void;
@@ -153,6 +155,8 @@ export function MapCanvas({
   canShowStandArt,
   canInspectToken,
   canMoveSelected,
+  combatActionBlocked = false,
+  combatActionBlockedReason,
   onSelectId,
   onSetMoveArmed,
   onSetStandMoveArmed,
@@ -270,6 +274,12 @@ export function MapCanvas({
   const effectiveTool: CanvasTool = standMoveArmed || moveArmed ? 'move' : tool;
 
   function selectTool(next: CanvasTool) {
+    if (next === 'move' && !isGm && combatActionBlocked) {
+      onSetMoveArmed(false);
+      onSetStandMoveArmed(false);
+      onError(combatActionBlockedReason || 'Aguarde seu turno para se mover no combate.');
+      return;
+    }
     setTool(next);
     if (next === 'move') {
       if (selectedStandOwnerId && myToken && selectedStandOwnerId === myToken.id) {
@@ -310,6 +320,11 @@ export function MapCanvas({
 
     // Mover Stand projetado respeitando a distância máxima definida na ficha (max_zone)
     if (standMoveArmed && myToken && myCharacter) {
+      if (!isGm && combatActionBlocked) {
+        onSetStandMoveArmed(false);
+        onError(combatActionBlockedReason || 'Aguarde seu turno para mover o Stand no combate.');
+        return;
+      }
       const maxZone = (myCharacter.core_data.max_zone || 'colado') as ZoneKey;
       const maxMeters = ZONE_META[maxZone].maxMeters;
       const dist = distanceMetersBetweenTokens(
@@ -631,12 +646,15 @@ export function MapCanvas({
               ] as const
             ).map(([key, label, Icon]) => {
               const active = effectiveTool === key;
+              const blockedMove = key === 'move' && !isGm && combatActionBlocked;
               return (
                 <button
                   key={key}
                   type="button"
+                  disabled={blockedMove}
+                  title={blockedMove ? combatActionBlockedReason || 'Aguarde seu turno' : undefined}
                   onClick={() => selectTool(key)}
-                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition ${
+                  className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-40 ${
                     active
                       ? 'border-amber-400 bg-amber-400 text-zinc-950'
                       : 'border-zinc-700 bg-zinc-950 text-zinc-300 hover:border-zinc-500'

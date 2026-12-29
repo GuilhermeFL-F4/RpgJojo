@@ -4,6 +4,7 @@ import {
   EyeOff,
   Link2,
   Loader2,
+  Lock,
   MapPin,
   Send,
   Sparkles,
@@ -35,6 +36,8 @@ interface ActionComposerProps {
   tokens: SceneToken[];
   selectedTokenId?: string | null;
   activeSecretPreps: SecretPreparation[];
+  actionBlocked?: boolean;
+  actionBlockedReason?: string;
   initialTab?: 'action' | 'secret';
   preselectedPrepId?: string | null;
   onClearPreselectedPrep?: () => void;
@@ -65,6 +68,8 @@ export function ActionComposer({
   tokens,
   selectedTokenId = null,
   activeSecretPreps,
+  actionBlocked = false,
+  actionBlockedReason,
   initialTab,
   preselectedPrepId = null,
   onClearPreselectedPrep,
@@ -156,7 +161,7 @@ export function ActionComposer({
   void freeRollEnabled;
 
   async function handleSubmitPublicAction() {
-    if (busy) return;
+    if (busy || (!isGm && actionBlocked)) return;
     setBusy(true);
     setFeedback(null);
     const autoDesc = description.trim() || intentLabel;
@@ -224,7 +229,7 @@ export function ActionComposer({
   }
 
   async function handleSubmitSecretAction() {
-    if (!secretTitle.trim() || busy) return;
+    if (!secretTitle.trim() || busy || (!isGm && actionBlocked)) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -291,6 +296,13 @@ export function ActionComposer({
         )}
       </div>
 
+      {!isGm && actionBlocked && (
+        <div className="flex items-center gap-2 rounded-xl border border-red-500/40 bg-red-500/10 px-3 py-2 text-[11px] font-semibold text-red-200">
+          <Lock className="h-3.5 w-3.5 shrink-0 text-red-400" />
+          <span>{actionBlockedReason || 'Aguarde seu turno para agir no combate.'}</span>
+        </div>
+      )}
+
       {tab === 'secret' ? (
         <div className="space-y-2.5 text-xs">
           <p className="text-[11px] text-zinc-400">
@@ -334,7 +346,7 @@ export function ActionComposer({
 
             <button
               type="button"
-              disabled={!secretTitle.trim() || busy}
+              disabled={!secretTitle.trim() || busy || (!isGm && actionBlocked)}
               onClick={() => void handleSubmitSecretAction()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-sky-400 px-4 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-sky-300 disabled:opacity-40"
             >
@@ -445,6 +457,7 @@ export function ActionComposer({
                   type="button"
                   disabled={
                     busy ||
+                    actionBlocked ||
                     (Boolean(linkedPrepId) && !connectionText.trim()) ||
                     (!linkedPrepId && !resolvedRequestTokenId)
                   }

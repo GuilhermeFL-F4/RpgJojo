@@ -65,6 +65,8 @@ interface UnifiedFeedAndRollerProps {
   secretRolls: RollLog[];
   prompts: Prompt[];
   secretPrompts: Prompt[];
+  combatActionBlocked?: boolean;
+  combatActionBlockedReason?: string;
   onRoomUpdated: (room: Room) => void;
   onRefresh: () => Promise<void>;
   onError: (msg: string) => void;
@@ -108,7 +110,7 @@ const STAND_STAT_LABELS: ReadonlyArray<readonly [string, string]> = [
   ['potencial', 'Potencial'],
 ];
 
-function buildCharacterStats(ch: Character): StatOption[] {
+function buildCharacterStats(ch: Character, includeStand = true): StatOption[] {
   const list: StatOption[] = [];
   const h = ch.core_data.human_stats;
   list.push(
@@ -116,6 +118,7 @@ function buildCharacterStats(ch: Character): StatOption[] {
     { key: 'Mente', label: `Mente (${h.mente}d)`, dice: h.mente },
     { key: 'Presença', label: `Presença (${h.presenca}d)`, dice: h.presenca },
   );
+  if (!includeStand) return list;
   const s = ch.core_data.stats as Record<string, string | undefined>;
   for (const [k, label] of STAND_STAT_LABELS) {
     const rk = s[k];
@@ -160,6 +163,8 @@ export function UnifiedFeedAndRoller({
   secretRolls,
   prompts,
   secretPrompts,
+  combatActionBlocked = false,
+  combatActionBlockedReason,
   onRoomUpdated,
   onRefresh,
   onError,
@@ -248,7 +253,12 @@ export function UnifiedFeedAndRoller({
         list.push(...buildCharacterStats(myCharacter));
       }
     } else if (myCharacter) {
-      list.push(...buildCharacterStats(myCharacter));
+      list.push(
+        ...buildCharacterStats(
+          myCharacter,
+          !Boolean(myCharacter.optional_data?.stand_hidden_from_owner),
+        ),
+      );
     }
     return list;
   }, [isGm, targetPlayerChar, targetSceneToken, targetTemplate, myCharacter, manualBase]);
@@ -366,7 +376,7 @@ export function UnifiedFeedAndRoller({
     [templates],
   );
 
-  const canPlayerRollDirect = room.settings.free_roll_enabled;
+  const canPlayerRollDirect = room.settings.free_roll_enabled && !combatActionBlocked;
 
   async function handleToggleFreeRoll() {
     if (!isGm || busyKey) return;
@@ -652,13 +662,21 @@ export function UnifiedFeedAndRoller({
           </div>
         </div>
 
-        {/* Se for Jogador e Rolagem Livre estiver OFF: aviso limpo (inclusive no Combate!) */}
+        {/* Se for Jogador e Rolagem Livre estiver OFF (ou bloqueado fora do turno): aviso limpo */}
         {!isGm && !canPlayerRollDirect ? (
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/70 px-3 py-3 text-center text-xs text-zinc-400">
-            O <strong className="text-amber-300">Mestre</strong> controla e customiza as rolagens
-            (inclusive no Combate). Fale sua ação na call e use{' '}
-            <strong className="text-zinc-200">Pedir Rolagem</strong> abaixo do mapa, ou aguarde o
-            Mestre disparar os dados.
+            {combatActionBlocked ? (
+              <span className="font-semibold text-red-200">
+                {combatActionBlockedReason || 'Aguarde seu turno para agir no combate.'}
+              </span>
+            ) : (
+              <>
+                O <strong className="text-amber-300">Mestre</strong> controla e customiza as
+                rolagens (inclusive no Combate). Fale sua ação na call e use{' '}
+                <strong className="text-zinc-200">Pedir Rolagem</strong> abaixo do mapa, ou aguarde
+                o Mestre disparar os dados.
+              </>
+            )}
           </div>
         ) : (
           <>

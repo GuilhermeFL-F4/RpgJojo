@@ -23,9 +23,12 @@ import {
 } from 'lucide-react';
 import type {
   Character,
+  CombatTurnLockMode,
   ComboState,
   ParticipantPublic,
+  PlayerCombatOverride,
   Prompt,
+  Room,
   RoomMode,
   RoomRulesConfig,
   SceneToken,
@@ -41,6 +44,7 @@ import { GmRollRequestCard } from './GmRollRequestCard';
 
 interface GmPlayersDrawerProps {
   creds: SessionCreds;
+  room: Room;
   roomMode: RoomMode;
   rulesConfig: RoomRulesConfig;
   comboState: ComboState;
@@ -52,6 +56,7 @@ interface GmPlayersDrawerProps {
   secretPrompts: Prompt[];
   secretPreparations: SecretPreparation[];
   mysteryMoveUsedBy: Record<string, number>;
+  onRoomUpdated: (room: Room) => void;
   onInspectCharacter: (ch: Character) => void;
   onRefresh: () => Promise<void>;
   onError: (msg: string) => void;
@@ -61,6 +66,7 @@ type PlayerActionDrawerKind = 'test' | 'item' | 'whisper' | 'pocket' | null;
 
 export function GmPlayersDrawer({
   creds,
+  room,
   roomMode,
   rulesConfig,
   comboState,
@@ -72,6 +78,7 @@ export function GmPlayersDrawer({
   secretPrompts,
   secretPreparations,
   mysteryMoveUsedBy,
+  onRoomUpdated,
   onInspectCharacter,
   onRefresh,
   onError,
@@ -244,6 +251,48 @@ export function GmPlayersDrawer({
         await onRefresh();
       },
       'Erro ao ajustar Kakugo.',
+    );
+  }
+
+  const combatLockMode: CombatTurnLockMode = room.settings.combat_turn_lock ?? 'enforce';
+  const combatOverrides: Record<string, PlayerCombatOverride> =
+    room.settings.combat_override_by_pid ?? {};
+
+  async function handleSetCombatLockMode(nextMode: CombatTurnLockMode) {
+    await runBusy(
+      'gm_combat_lock',
+      async () => {
+        const updated = await api.gmUpdateRoomState(creds, {
+          settings: {
+            ...room.settings,
+            combat_turn_lock: nextMode,
+          },
+        });
+        onRoomUpdated(updated);
+      },
+      'Erro ao alterar trava de ações no combate.',
+    );
+  }
+
+  async function handleSetPlayerCombatOverride(
+    pid: string,
+    next: PlayerCombatOverride | null,
+  ) {
+    const nextMap: Record<string, PlayerCombatOverride> = { ...combatOverrides };
+    if (next === null) delete nextMap[pid];
+    else nextMap[pid] = next;
+    await runBusy(
+      `gm_ov_${pid}`,
+      async () => {
+        const updated = await api.gmUpdateRoomState(creds, {
+          settings: {
+            ...room.settings,
+            combat_override_by_pid: nextMap,
+          },
+        });
+        onRoomUpdated(updated);
+      },
+      'Erro ao alterar permissão manual do jogador.',
     );
   }
 
@@ -872,6 +921,40 @@ export function GmPlayersDrawer({
       {/* === ABA 2: ESPELHO RÁPIDO DE TODOS OS PERSONAGENS === */}
       {activeSubTab === 'players' && (
         <div className="space-y-2.5">
+          {/* Controle manual global de ações no combate (só aparece em Modo B) */}
+          {roomMode === 'modo_b' && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-red-500/35 bg-red-500/5 px-2.5 py-2 text-[10px]">
+              <span className="font-bold uppercase text-red-200">Ações no Combate:</span>
+              <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-950 p-0.5">
+                {(
+                  [
+                    ['enforce', 'Por Turno'],
+                    ['unlocked', 'Liberar Todos'],
+                    ['locked_all', 'Bloquear Todos'],
+                  ] as const
+                ).map(([m, lbl]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    disabled={busyKey !== null}
+                    onClick={() => void handleSetCombatLockMode(m)}
+                    className={`rounded-md px-2 py-0.5 font-bold transition ${
+                      combatLockMode === m
+                        ? m === 'unlocked'
+                          ? 'bg-emerald-400 text-zinc-950'
+                          : m === 'locked_all'
+                            ? 'bg-red-500 text-white'
+                            : 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:text-zinc-100'
+                    }`}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           {allCharacters.length === 0 ? (
             <p className="py-4 text-center text-xs text-zinc-500">
               Nenhum personagem cadastrado nesta sala ainda.
@@ -1104,6 +1187,41 @@ export function GmPlayersDrawer({
                         </button>
                       </>
                     )}
+
+                    {roomMode === 'modo_b' && (() => {
+                      const ov = combatOverrides[ch.participant_id] ?? null;
+                      return (
+                        <div className="inline-flex items-center gap-0.5 rounded-lg border border-zinc-800 bg-zinc-900 p-0.5">
+                          {(
+                            [
+                              [null, 'Turno'],
+                              ['allow', 'Liberar'],
+                              ['block', 'Bloquear'],
+                            ] as const
+                          ).map(([val, lbl]) => (
+                            <button
+                              key={lbl}
+                              type="button"
+                              disabled={busyKey !== null}
+                              onClick={() =>
+                                void handleSetPlayerCombatOverride(ch.participant_id, val)
+                              }
+                              className={`rounded px-1.5 py-0.5 text-[9px] font-bold transition ${
+                                ov === val
+                                  ? val === 'allow'
+                                    ? 'bg-emerald-400 text-zinc-950'
+                                    : val === 'block'
+                                      ? 'bg-red-500 text-white'
+                                      : 'bg-amber-400 text-zinc-950'
+                                  : 'text-zinc-400 hover:text-zinc-100'
+                              }`}
+                            >
+                              {lbl}
+                            </button>
+                          ))}
+                        </div>
+                      );
+                    })()}
 
                     {roomMode === 'modo_a' && usedM > 0 && (
                       <button

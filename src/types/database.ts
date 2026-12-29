@@ -37,6 +37,8 @@ import type {
 } from './rules';
 
 export type InitiativeMode = 'standard' | 'always_interleaved';
+export type CombatTurnLockMode = 'enforce' | 'unlocked' | 'locked_all';
+export type PlayerCombatOverride = 'allow' | 'block';
 
 export interface ComboState {
   active: boolean;
@@ -53,6 +55,8 @@ export interface RoomSettings {
   freeze_roleplay_move: boolean;
   players_edit_cosmetics: boolean;
   mystery_secret_costs_action?: boolean;
+  combat_turn_lock?: CombatTurnLockMode;
+  combat_override_by_pid?: Record<string, PlayerCombatOverride>;
 }
 
 export interface CharacterVisibility {

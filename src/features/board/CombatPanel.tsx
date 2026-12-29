@@ -11,6 +11,7 @@ import {
   Flame,
   Hourglass,
   Loader2,
+  Lock,
   Play,
   Plus,
   RotateCcw,
@@ -22,6 +23,7 @@ import {
   Swords,
   Trash2,
   Tv,
+  Unlock,
   X,
   Zap,
 } from 'lucide-react';
@@ -30,6 +32,7 @@ import type {
   BoardV2RoomState,
   Character,
   CombatState,
+  CombatTurnLockMode,
   Condition,
   CustomClock,
   EntityMove,
@@ -37,6 +40,7 @@ import type {
   InitiativeStat,
   ParticipantMe,
   ParticipantPublic,
+  PlayerCombatOverride,
   Prompt,
   RankValue,
   ReactionType,
@@ -75,6 +79,7 @@ interface CombatPanelProps {
   prompts: Prompt[];
   tokens: SceneToken[];
   templates: EntityTemplate[];
+  onRoomUpdated: (room: Room) => void;
   onRoomV2Updated: (next: BoardV2RoomState) => void;
   onRefresh: () => Promise<void>;
   onError: (msg: string) => void;
@@ -142,6 +147,7 @@ export function CombatPanel({
   prompts,
   tokens,
   templates,
+  onRoomUpdated,
   onRoomV2Updated,
   onRefresh,
   onError,
@@ -251,8 +257,55 @@ export function CombatPanel({
     isGm &&
     (room.mode === 'modo_b' || combatState.phase !== 'idle' || combatState.turn_order.length > 0);
 
+  const combatLockMode: CombatTurnLockMode = room.settings.combat_turn_lock ?? 'enforce';
+  const combatOverrides: Record<string, PlayerCombatOverride> =
+    room.settings.combat_override_by_pid ?? {};
+
   const zoneLimit = Number(roomV2?.combat_move_zone_limit ?? 1);
   const stoppedTime = roomV2?.stopped_time_target ?? null;
+
+  async function handleSetCombatLockMode(nextMode: CombatTurnLockMode) {
+    if (!isGm) return;
+    await runBusy(
+      'combat_lock_mode',
+      async () => {
+        const updated = await api.gmUpdateRoomState(creds, {
+          settings: {
+            ...room.settings,
+            combat_turn_lock: nextMode,
+          },
+        });
+        onRoomUpdated(updated);
+      },
+      'Erro ao alterar bloqueio de ações no combate.',
+    );
+  }
+
+  async function handleSetPlayerCombatOverride(
+    pid: string,
+    next: PlayerCombatOverride | null,
+  ) {
+    if (!isGm) return;
+    const nextMap: Record<string, PlayerCombatOverride> = { ...combatOverrides };
+    if (next === null) {
+      delete nextMap[pid];
+    } else {
+      nextMap[pid] = next;
+    }
+    await runBusy(
+      `combat_ov_${pid}`,
+      async () => {
+        const updated = await api.gmUpdateRoomState(creds, {
+          settings: {
+            ...room.settings,
+            combat_override_by_pid: nextMap,
+          },
+        });
+        onRoomUpdated(updated);
+      },
+      'Erro ao ajustar permissão manual do jogador.',
+    );
+  }
 
   async function runBusy(key: string, fn: () => Promise<void>, fallbackErr: string) {
     setBusyKey(key);
@@ -386,6 +439,19 @@ export function CombatPanel({
           await api.gmTriggerFx(creds, 'menacing_off', {});
         }
         await api.gmSetRoomModeV2(creds, 'roleplay', endCleanup);
+        if (
+          room.settings.combat_turn_lock !== 'enforce' ||
+          Object.keys(combatOverrides).length > 0
+        ) {
+          const resetRoom = await api.gmUpdateRoomState(creds, {
+            settings: {
+              ...room.settings,
+              combat_turn_lock: 'enforce',
+              combat_override_by_pid: {},
+            },
+          });
+          onRoomUpdated(resetRoom);
+        }
         setEndCombatOpen(false);
         setFeedback('Combate encerrado — sala de volta ao Roleplay.');
         await onRefresh();
@@ -853,6 +919,75 @@ export function CombatPanel({
             </div>
           </div>
 
+          {/* Controle de Ações dos Jogadores no Combate (Por Turno / Liberar Todos / Bloquear Todos) */}
+          {isGm && (
+            <div className="space-y-1.5 rounded-xl border border-zinc-800 bg-zinc-950/75 p-2.5 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase text-zinc-400">
+                  {combatLockMode === 'unlocked' ? (
+                    <Unlock className="h-3 w-3 text-emerald-400" />
+                  ) : (
+                    <Lock className="h-3 w-3 text-amber-400" />
+                  )}
+                  Ações dos Jogadores:
+                </span>
+                <div className="inline-flex rounded-lg border border-zinc-800 bg-zinc-900 p-0.5 text-[10px]">
+                  {(
+                    [
+                      ['enforce', 'Por Turno'],
+                      ['unlocked', 'Liberar Todos'],
+                      ['locked_all', 'Bloquear Todos'],
+                    ] as const
+                  ).map(([m, lbl]) => (
+                    <button
+                      key={m}
+                      type="button"
+                      disabled={busyKey !== null}
+                      onClick={() => void handleSetCombatLockMode(m)}
+                      className={`rounded-md px-2 py-0.5 font-bold transition ${
+                        combatLockMode === m
+                          ? m === 'unlocked'
+                            ? 'bg-emerald-400 text-zinc-950'
+                            : m === 'locked_all'
+                              ? 'bg-red-500 text-white'
+                              : 'bg-amber-400 text-zinc-950'
+                          : 'text-zinc-400 hover:text-zinc-100'
+                      }`}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {Object.keys(combatOverrides).length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px] text-zinc-400">
+                  <span>
+                    Exceções manuais ativas: {Object.keys(combatOverrides).length} jogador(es)
+                  </span>
+                  <button
+                    type="button"
+                    disabled={busyKey !== null}
+                    onClick={() =>
+                      void runBusy(
+                        'clr_ov',
+                        async () => {
+                          const updated = await api.gmUpdateRoomState(creds, {
+                            settings: { ...room.settings, combat_override_by_pid: {} },
+                          });
+                          onRoomUpdated(updated);
+                        },
+                        'Erro ao limpar exceções.',
+                      )
+                    }
+                    className="font-semibold text-amber-300 hover:underline"
+                  >
+                    Limpar exceções
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Confirmação rápida para Encerrar Combate na hora que o Mestre quiser */}
           {endCombatOpen && isGm && (
             <div className="space-y-2.5 rounded-xl border border-red-400/50 bg-zinc-950/95 p-3 text-xs">
@@ -1268,6 +1403,29 @@ export function CombatPanel({
                         )}
                         {isGm && (
                           <>
+                            {entry.kind === 'player' && entry.ref_id && (() => {
+                              const pid = entry.ref_id;
+                              const ov = combatOverrides[pid] ?? null;
+                              const nextOv: PlayerCombatOverride | null =
+                                ov === null ? 'allow' : ov === 'allow' ? 'block' : null;
+                              return (
+                                <button
+                                  type="button"
+                                  disabled={busyKey !== null}
+                                  onClick={() => void handleSetPlayerCombatOverride(pid, nextOv)}
+                                  className={`rounded border px-1.5 py-0.5 text-[9px] font-bold ${
+                                    ov === 'allow'
+                                      ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200'
+                                      : ov === 'block'
+                                        ? 'border-red-400/60 bg-red-500/20 text-red-200'
+                                        : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                                  }`}
+                                  title="Alternar permissão manual deste jogador: Por Turno → Liberado → Bloqueado"
+                                >
+                                  {ov === 'allow' ? 'Livre' : ov === 'block' ? 'Bloq.' : 'Turno'}
+                                </button>
+                              );
+                            })()}
                             {!isCurrent && (
                               <button
                                 type="button"

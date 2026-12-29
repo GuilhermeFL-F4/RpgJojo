@@ -262,6 +262,72 @@ export function canAdvanceTurn(
 }
 
 /**
+ * Define se um jogador pode agir no Combate (andar, projetar/mover Stand, pedir rolagem, interagir):
+ * - Mestre sempre livre; fora do Modo B sempre livre.
+ * - Override individual do Mestre (`allow` / `block`) prevalece sobre o modo global.
+ * - Modo global: 'enforce' (padrão: só na própria vez), 'unlocked' (todos liberados), 'locked_all' (todos travados).
+ */
+export function getCombatActionAccess(params: {
+  isGm: boolean;
+  room: Pick<Room, 'mode' | 'settings'>;
+  combatState: CombatState;
+  participantId: string;
+}): PermissionCheckResult {
+  const { isGm, room, combatState, participantId } = params;
+
+  if (isGm || room.mode !== 'modo_b') {
+    return { allowed: true };
+  }
+
+  const override = room.settings.combat_override_by_pid?.[participantId];
+  if (override === 'allow') {
+    return { allowed: true };
+  }
+  if (override === 'block') {
+    return {
+      allowed: false,
+      reason: 'Suas ações no combate foram bloqueadas manualmente pelo Mestre.',
+    };
+  }
+
+  const mode = room.settings.combat_turn_lock ?? 'enforce';
+  if (mode === 'unlocked') {
+    return { allowed: true };
+  }
+  if (mode === 'locked_all') {
+    return {
+      allowed: false,
+      reason: 'O Mestre bloqueou todas as ações dos jogadores no combate.',
+    };
+  }
+
+  const hasQueue =
+    combatState.phase === 'active' ||
+    (combatState.phase === 'idle' && combatState.turn_order.length > 0);
+  if (!hasQueue) {
+    return {
+      allowed: false,
+      reason:
+        combatState.phase === 'initiative'
+          ? 'Aguardando a rolagem de Iniciativa para liberar os turnos.'
+          : 'Aguardando o Mestre iniciar os turnos do combate.',
+    };
+  }
+
+  const activeEntry = combatState.turn_order[combatState.active_turn_index] ?? null;
+  if (activeEntry && activeEntry.kind === 'player' && activeEntry.ref_id === participantId) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    reason: activeEntry
+      ? `Aguarde seu turno — vez atual de ${activeEntry.label}.`
+      : 'Aguarde seu turno para agir no combate.',
+  };
+}
+
+/**
  * Validação prévia do formulário espelhando public._validate_core_data() no SQL.
  */
 export function canFinalizeCharacter(

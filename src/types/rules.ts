@@ -153,6 +153,7 @@ export interface CharacterOptionalData {
   tragic_flaw?: string;
   tactical_applications?: TacticalApplication[];
   sub_stand?: SubStandData | null;
+  stand_hidden_from_owner?: boolean;
   [key: string]: unknown;
 }
 

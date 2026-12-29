@@ -53,6 +53,8 @@ interface TokenPopoverProps {
   canInspect: boolean;
   canMove: boolean;
   moveBlockedReason?: string;
+  combatActionBlocked?: boolean;
+  combatActionBlockedReason?: string;
   moveArmed: boolean;
   standMoveArmed: boolean;
   isMyCharacterToken: boolean;
@@ -85,6 +87,8 @@ export function TokenPopover({
   canInspect,
   canMove,
   moveBlockedReason,
+  combatActionBlocked = false,
+  combatActionBlockedReason,
   moveArmed,
   standMoveArmed,
   isMyCharacterToken,
@@ -619,9 +623,10 @@ export function TokenPopover({
         {!isGm && isPickable && (
           <button
             type="button"
-            disabled={busy !== null}
+            disabled={busy !== null || combatActionBlocked}
             onClick={() => void handlePickupItem()}
-            className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-bold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+            title={combatActionBlocked ? combatActionBlockedReason : undefined}
+            className="inline-flex flex-1 items-center justify-center gap-1 rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-bold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-40"
           >
             <Backpack className="h-3.5 w-3.5" />
             Pegar Item
@@ -629,9 +634,14 @@ export function TokenPopover({
         )}
       </div>
 
-      {/* Controles de Stand do próprio Jogador */}
-      {isMyCharacterToken && tokenV2 && (
-        <div className="space-y-1.5 rounded-xl border border-purple-500/30 bg-purple-950/20 p-2.5">
+      {/* Controles de Stand do próprio Jogador (ocultos se Stand ainda não foi revelado ao dono) */}
+      {isMyCharacterToken &&
+        tokenV2 &&
+        (isGm || !linkedCharacter?.optional_data?.stand_hidden_from_owner) && (
+        <div
+          className="space-y-1.5 rounded-xl border border-purple-500/30 bg-purple-950/20 p-2.5"
+          title={!isGm && combatActionBlocked ? combatActionBlockedReason : undefined}
+        >
           <div className="flex items-center justify-between text-[11px] font-bold text-purple-200">
             <span className="inline-flex items-center gap-1">
               <Sparkles className="h-3.5 w-3.5 text-purple-400" />
@@ -648,11 +658,11 @@ export function TokenPopover({
           <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
-              disabled={busy !== null}
+              disabled={busy !== null || (!isGm && combatActionBlocked)}
               onClick={() =>
                 void handlePlayerStandToggle(!tokenV2.stand_summoned, false)
               }
-              className="flex-1 rounded-lg border border-purple-500/40 bg-zinc-950 px-2 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-500/20 disabled:opacity-50"
+              className="flex-1 rounded-lg border border-purple-500/40 bg-zinc-950 px-2 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-500/20 disabled:opacity-40"
             >
               {tokenV2.stand_summoned ? 'Guardar' : 'Invocar'}
             </button>
@@ -660,19 +670,20 @@ export function TokenPopover({
               <>
                 <button
                   type="button"
-                  disabled={busy !== null}
+                  disabled={busy !== null || (!isGm && combatActionBlocked)}
                   onClick={() =>
                     void handlePlayerStandToggle(true, !tokenV2.stand_projected)
                   }
-                  className="flex-1 rounded-lg border border-purple-500/40 bg-zinc-950 px-2 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-500/20 disabled:opacity-50"
+                  className="flex-1 rounded-lg border border-purple-500/40 bg-zinc-950 px-2 py-1 text-[11px] font-semibold text-purple-200 hover:bg-purple-500/20 disabled:opacity-40"
                 >
                   {tokenV2.stand_projected ? 'Acoplar' : 'Projetar'}
                 </button>
                 {tokenV2.stand_projected && (
                   <button
                     type="button"
+                    disabled={!isGm && combatActionBlocked}
                     onClick={onToggleStandMoveArm}
-                    className={`w-full rounded-lg px-2 py-1 text-[11px] font-bold transition ${
+                    className={`w-full rounded-lg px-2 py-1 text-[11px] font-bold transition disabled:opacity-40 ${
                       standMoveArmed
                         ? 'bg-purple-400 text-zinc-950'
                         : 'border border-purple-400/50 bg-purple-500/20 text-purple-100 hover:bg-purple-500/30'
@@ -690,7 +701,11 @@ export function TokenPopover({
       {/* Interação rápida do Jogador */}
       {!isGm && !isMyCharacterToken && token && (
         <div className="space-y-1.5">
-          {token.hotspot_config?.enabled && !showInteractionInput ? (
+          {combatActionBlocked ? (
+            <p className="rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-red-200">
+              {combatActionBlockedReason || 'Aguarde seu turno para interagir no combate.'}
+            </p>
+          ) : token.hotspot_config?.enabled && !showInteractionInput ? (
             <button
               type="button"
               disabled={busy !== null}
