@@ -23,7 +23,24 @@ export type InitiativeStat = 'velocidade' | 'mente';
 export type ReflexDamage = 'sim' | 'nao' | 'parcial';
 
 export type RollTier = 'fail' | 'partial' | 'clean' | 'crit';
-export type RollLogTier = RollTier | 'secret';
+export type RollLogTier = RollTier | 'secret' | 'blind';
+
+export type ActionIntent =
+  | 'attack'
+  | 'advantage'
+  | 'narrative_effect'
+  | 'combo'
+  | 'study'
+  | 'secret'
+  | 'reaction'
+  | 'free';
+
+export type SceneOverlayKey = 'none' | 'rain' | 'dark' | 'smoke' | 'sepia' | 'tension';
+export type VisibilityScope = 'public' | 'gm_only' | 'owner_and_gm';
+export type RollVisibilityScope = 'public' | 'owner_and_gm' | 'gm_only' | 'nearby';
+export type SecretPrepStatus = 'active' | 'used' | 'failed' | 'discarded';
+export type NarrativeTagTargetKind = 'scene' | 'character' | 'token';
+export type ClueKind = 'physical' | 'test' | 'human';
 
 export type WoundSeverity = 'light' | 'moderate' | 'severe';
 export type HealthLabel = 'healthy' | 'light' | 'moderate' | 'severe' | 'out';
@@ -31,7 +48,7 @@ export type HealthLabel = 'healthy' | 'light' | 'moderate' | 'severe' | 'out';
 export type KakugoMode = 'upgrade_roll' | 'sacrifice_action' | 'last_breath';
 export type ReactionType = 'esquivar' | 'bloquear' | 'contra_atacar';
 
-export type EntityType = 'character' | 'npc' | 'enemy' | 'prop' | 'item' | 'area';
+export type EntityType = 'character' | 'npc' | 'enemy' | 'prop' | 'item' | 'area' | 'marker';
 export type TemplateKind = 'npc' | 'enemy' | 'prop' | 'item';
 export type RevealLayer = 0 | 1 | 2 | 3;
 
@@ -44,8 +61,18 @@ export type PromptKind =
   | 'test_request'
   | 'reaction_prompt'
   | 'interaction_request'
-  | 'whisper_clue';
-export type PromptStatus = 'pending' | 'resolved' | 'dismissed';
+  | 'whisper_clue'
+  | 'secret_action_request'
+  | 'secret_use_proposal'
+  | 'study_enemy_result'
+  | 'item_granted';
+export type PromptStatus =
+  | 'pending'
+  | 'accepted'
+  | 'denied'
+  | 'awaiting_roll'
+  | 'resolved'
+  | 'dismissed';
 
 export type AuditKind = 'undo' | 'sheet_log';
 

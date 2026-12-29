@@ -6,8 +6,11 @@ import {
   type AllySummary,
   type Character,
   type HealthLabel,
+  type RankValue,
+  type StandStats,
 } from '../types';
 import { getHealthLabel, getHealthLabelPt } from '../lib/rules/wounds';
+import { StandRadarChart } from '../features/sheet/StandRadarChart';
 
 interface WoundBoxes {
   light: boolean[];
@@ -61,15 +64,7 @@ const STAND_AXES = [
   { key: 'potencial', label: 'POT' },
 ] as const;
 
-const RANK_SCORE: Record<string, number> = {
-  E: 1,
-  D: 2,
-  C: 3,
-  B: 4,
-  A: 5,
-  '∞': 5.4,
-  'Ø': 0,
-};
+const VALID_RANKS: ReadonlySet<string> = new Set(['E', 'D', 'C', 'B', 'A', 'Ø', '∞', '?']);
 
 const HEALTH_CLASS: Record<HealthLabel, string> = {
   healthy: 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300',
@@ -260,73 +255,19 @@ export function inspectFromToken(
   };
 }
 
-function StandRadar({ stats, color }: { stats: Record<string, string>; color: string }) {
-  const cx = 90;
-  const cy = 90;
-  const maxR = 62;
-
-  const point = (index: number, ratio: number) => {
-    const angle = (-Math.PI / 2) + (index * Math.PI * 2) / 6;
-    return [cx + Math.cos(angle) * maxR * ratio, cy + Math.sin(angle) * maxR * ratio] as const;
+function toStandStats(raw: Record<string, string>): StandStats {
+  const pick = (key: keyof StandStats): RankValue => {
+    const normalized = (raw[key] ?? '?').trim().toUpperCase();
+    return VALID_RANKS.has(normalized) ? (normalized as RankValue) : '?';
   };
-
-  const poly = (ratio: number) =>
-    STAND_AXES.map((_, i) => point(i, ratio).join(',')).join(' ');
-
-  const dataPoly = STAND_AXES.map((axis, i) => {
-    const raw = (stats[axis.key] || '?').toUpperCase();
-    const score = RANK_SCORE[raw] ?? 0;
-    return point(i, Math.min(score, 5.4) / 5).join(',');
-  }).join(' ');
-
-  return (
-    <div className="flex flex-col items-center gap-2 rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
-      <svg viewBox="0 0 180 180" className="h-44 w-44">
-        {[0.2, 0.4, 0.6, 0.8, 1].map((r) => (
-          <polygon
-            key={r}
-            points={poly(r)}
-            fill="none"
-            stroke="#27272a"
-            strokeWidth={r === 1 ? 1.5 : 1}
-          />
-        ))}
-        {STAND_AXES.map((_, i) => {
-          const [x, y] = point(i, 1);
-          return <line key={i} x1={cx} y1={cy} x2={x} y2={y} stroke="#27272a" strokeWidth={1} />;
-        })}
-        <polygon points={dataPoly} fill={color} fillOpacity={0.28} stroke={color} strokeWidth={2} />
-        {STAND_AXES.map((axis, i) => {
-          const [lx, ly] = point(i, 1.24);
-          const rank = (stats[axis.key] || '?').toUpperCase();
-          return (
-            <g key={axis.key}>
-              <text
-                x={lx}
-                y={ly - 4}
-                textAnchor="middle"
-                fill="#a1a1aa"
-                fontSize={8.5}
-                fontWeight={700}
-              >
-                {axis.label}
-              </text>
-              <text
-                x={lx}
-                y={ly + 7}
-                textAnchor="middle"
-                fill="#fafafa"
-                fontSize={10}
-                fontWeight={800}
-              >
-                {rank}
-              </text>
-            </g>
-          );
-        })}
-      </svg>
-    </div>
-  );
+  return {
+    poder: pick('poder'),
+    velocidade: pick('velocidade'),
+    alcance: pick('alcance'),
+    durabilidade: pick('durabilidade'),
+    precisao: pick('precisao'),
+    potencial: pick('potencial'),
+  };
 }
 
 interface InspectCardModalProps {
@@ -491,7 +432,13 @@ export function InspectCardModal({ target, onClose, footerSlot }: InspectCardMod
                 {(target.humanStats || target.standStats || target.extraStats) && (
                   <div className="grid gap-3 sm:grid-cols-2">
                     {target.standStats && (
-                      <StandRadar stats={target.standStats} color={target.accentColor} />
+                      <div className="flex flex-col items-center justify-center rounded-xl border border-zinc-800 bg-zinc-950/70 p-3">
+                        <StandRadarChart
+                          stats={toStandStats(target.standStats)}
+                          color={target.accentColor}
+                          compact
+                        />
+                      </div>
                     )}
 
                     <div className="space-y-3">

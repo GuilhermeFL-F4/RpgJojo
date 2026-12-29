@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Lock,
   Map as MapIcon,
   MapPin,
   Move,
@@ -42,15 +43,18 @@ import {
   type StandStats,
   type TokenVisibility,
   type WoundSeverity,
+  
   type ZoneKey,
 } from '../../types';
-import { api, type SessionCreds } from '../../lib/supabase';
+import { api, type SceneTokenV2, type SessionCreds } from '../../lib/supabase';
+import { GENERIC_SPAWNERS } from '../../lib/spawners';
 import {
   WOUND_PRESETS,
   createWoundsFromSchema,
   getHealthLabel,
   getHealthLabelPt,
 } from '../../lib/rules/wounds';
+import { ImageUploadField } from '../../components/ImageUploadField';
 import { InspectCardModal, inspectFromToken } from '../../components/InspectCardModal';
 import { VisibilityControls } from '../../components/VisibilityControls';
 import { RulesPresetsPanel } from '../../components/RulesPresetsPanel';
@@ -68,6 +72,7 @@ interface SceneStudioProps {
   room?: Room;
   templates?: EntityTemplate[];
   tokens?: SceneToken[];
+  tokensV2?: SceneTokenV2[];
   characters?: Character[];
   customClocks?: CustomClock[];
   conditions?: Condition[];
@@ -80,19 +85,6 @@ interface SceneStudioProps {
   onRulesConfigUpdated?: (rulesConfig: RoomRulesConfig) => void;
   onTokenUpdated?: (updated: SceneToken) => void;
 }
-
-const GENERIC_SPAWNERS: ReadonlyArray<{
-  entity_type: EntityType;
-  icon_key: string;
-  label: string;
-  color: string;
-}> = [
-  { entity_type: 'npc', icon_key: 'civil', label: 'Civil', color: '#38bdf8' },
-  { entity_type: 'enemy', icon_key: 'ameaca', label: 'Ameaça', color: '#ef4444' },
-  { entity_type: 'prop', icon_key: 'objeto', label: 'Objeto', color: '#a1a1aa' },
-  { entity_type: 'item', icon_key: 'item', label: 'Item Pegável', color: '#10b981' },
-  { entity_type: 'area', icon_key: 'perigo', label: 'Área / Perigo', color: '#f97316' },
-];
 
 const STAND_AXES: ReadonlyArray<{ key: keyof StandStats; label: string }> = [
   { key: 'poder', label: 'POD' },
@@ -165,6 +157,7 @@ export function SceneStudio({
   room,
   templates = [],
   tokens = [],
+  tokensV2 = [],
   characters = [],
   customClocks = [],
   conditions = [],
@@ -219,9 +212,29 @@ export function SceneStudio({
     [isEditingActiveScene, tokens],
   );
 
+  const tokenV2Map = useMemo(() => {
+    const map = new Map<string, SceneTokenV2>();
+    if (!isEditingActiveScene) return map;
+    for (const tok of tokensV2) {
+      map.set(tok.id, tok);
+    }
+    return map;
+  }, [isEditingActiveScene, tokensV2]);
+
+  const extraMarkersV2 = useMemo(() => {
+    if (!isEditingActiveScene || !draft) return [];
+    const baseIds = new Set(sceneTokens.map((t) => t.id));
+    return tokensV2.filter((t) => t.scene_id === draft.id && !baseIds.has(t.id));
+  }, [isEditingActiveScene, draft, sceneTokens, tokensV2]);
+
   const selectedToken = useMemo(
     () => sceneTokens.find((t) => t.id === selectedTokenId) ?? null,
     [sceneTokens, selectedTokenId],
+  );
+
+  const selectedTokenV2 = useMemo(
+    () => (selectedTokenId ? (tokenV2Map.get(selectedTokenId) ?? null) : null),
+    [selectedTokenId, tokenV2Map],
   );
 
   const selectedSpawn = useMemo(
@@ -426,7 +439,7 @@ export function SceneStudio({
         setBusyAction('move_tok');
         setError(null);
         try {
-          const moved = await api.moveToken(creds, {
+          const moved = await api.moveTokenV2(creds, {
             tokenId: selectedToken.id,
             xPct,
             yPct,
@@ -573,7 +586,7 @@ export function SceneStudio({
           tokenDraft.y_pct !== selectedToken.y_pct);
 
       if (coordsChanged) {
-        const moved = await api.moveToken(creds, {
+        const moved = await api.moveTokenV2(creds, {
           tokenId: tokenDraft.id,
           xPct: tokenDraft.x_pct,
           yPct: tokenDraft.y_pct,
@@ -1143,6 +1156,9 @@ export function SceneStudio({
                   {/* Tokens da cena ativa */}
                   {sceneTokens.map((tok) => {
                     const isSel = tok.id === selectedTokenId;
+                    const v2 = tokenV2Map.get(tok.id);
+                    const isGmOnly = v2?.visibility_scope === 'gm_only';
+                    const isOwnerOnly = v2?.visibility_scope === 'owner_and_gm';
                     return (
                       <button
                         key={tok.id}
@@ -1154,38 +1170,85 @@ export function SceneStudio({
                           setCanvasTool('select');
                         }}
                         className={`absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-0.5 ${
-                          tok.reveal_layer === 0 ? 'opacity-60' : ''
+                          tok.reveal_layer === 0 || isGmOnly ? 'opacity-60' : ''
                         }`}
                         style={{ left: `${tok.x_pct}%`, top: `${tok.y_pct}%` }}
                       >
-                        <span
-                          className={`flex h-9 w-9 items-center justify-center overflow-hidden rounded-full border-2 text-[11px] font-black text-zinc-950 shadow-lg ${
-                            isSel ? 'scale-110 ring-2 ring-amber-300' : 'border-white/80'
-                          }`}
-                          style={{ backgroundColor: tok.color || '#7c3aed' }}
-                        >
-                          {tok.image_url ? (
-                            <img
-                              src={tok.image_url}
-                              alt={tok.label}
-                              className="h-full w-full object-cover"
-                            />
-                          ) : (
-                            tok.label.slice(0, 2).toUpperCase()
+                        <span className="relative">
+                          <span
+                            className={`flex h-9 w-9 items-center justify-center overflow-hidden rounded-full border-2 text-[11px] font-black text-zinc-950 shadow-lg ${
+                              isSel
+                                ? 'scale-110 ring-2 ring-amber-300'
+                                : v2?.stand_summoned
+                                  ? 'border-white/80 ring-2 ring-purple-400/80'
+                                  : 'border-white/80'
+                            }`}
+                            style={{ backgroundColor: tok.color || '#7c3aed' }}
+                          >
+                            {tok.image_url ? (
+                              <img
+                                src={tok.image_url}
+                                alt={tok.label}
+                                className="h-full w-full object-cover"
+                              />
+                            ) : (
+                              tok.label.slice(0, 2).toUpperCase()
+                            )}
+                          </span>
+                          {v2?.is_pos_locked && (
+                            <span
+                              className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-zinc-900 bg-amber-400 text-zinc-950"
+                              title="Posição travada (V2)"
+                            >
+                              <Lock className="h-2.5 w-2.5" />
+                            </span>
+                          )}
+                          {(isGmOnly || isOwnerOnly) && (
+                            <span
+                              className="absolute -left-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-zinc-900 bg-zinc-950 text-sky-300"
+                              title={isGmOnly ? 'Apenas Mestre (V2)' : 'Dono e Mestre (V2)'}
+                            >
+                              <EyeOff className="h-2.5 w-2.5" />
+                            </span>
                           )}
                         </span>
                         <span className="max-w-24 truncate rounded bg-zinc-950/90 px-1.5 py-0.5 text-[9px] font-semibold text-zinc-100">
                           {tok.label}
                         </span>
+                        {v2 && v2.colony_current !== null && v2.colony_max !== null && (
+                          <span className="rounded bg-purple-950/90 px-1 py-0.5 font-mono text-[8px] font-bold text-purple-200">
+                            {v2.colony_current}/{v2.colony_max}
+                          </span>
+                        )}
                       </button>
                     );
                   })}
+
+                  {/* Marcadores extras vindos apenas do overlay V2 (somente visualização) */}
+                  {extraMarkersV2.map((marker) => (
+                    <div
+                      key={`v2_${marker.id}`}
+                      title={`${marker.label} · ${marker.visibility_scope}`}
+                      className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-0.5 opacity-80"
+                      style={{ left: `${marker.x_pct}%`, top: `${marker.y_pct}%` }}
+                    >
+                      <span
+                        className="flex h-7 w-7 items-center justify-center rounded-md border-2 border-dashed border-sky-300 text-[10px] font-black text-zinc-950 shadow"
+                        style={{ backgroundColor: marker.color || '#38bdf8' }}
+                      >
+                        {marker.label.slice(0, 2).toUpperCase()}
+                      </span>
+                      <span className="max-w-24 truncate rounded bg-zinc-950/90 px-1.5 py-0.5 text-[8px] font-semibold text-sky-200">
+                        {marker.label}
+                      </span>
+                    </div>
+                  ))}
                 </div>
 
                 {/* Configurações gerais da cena */}
                 <div className="space-y-4 rounded-2xl border border-zinc-800 bg-zinc-900/70 p-4">
                   <div className="grid gap-3 md:grid-cols-2">
-                    <label className="space-y-1 text-xs font-semibold text-zinc-300">
+                    <label className="space-y-1 text-xs font-semibold text-zinc-300 md:col-span-2">
                       Nome do cenário
                       <input
                         type="text"
@@ -1194,18 +1257,18 @@ export function SceneStudio({
                         className={inputClass}
                       />
                     </label>
-                    <label className="space-y-1 text-xs font-semibold text-zinc-300">
-                      URL da imagem de fundo
-                      <input
-                        type="url"
-                        value={draft.bg_image_url ?? ''}
-                        onChange={(e) =>
-                          updateDraft('bg_image_url', e.target.value.trim() || null)
-                        }
-                        placeholder="https://..."
-                        className={inputClass}
+                    <div className="md:col-span-2">
+                      <ImageUploadField
+                        label="Imagem de fundo do cenário"
+                        hint="WebP até 3 MB · ou URL externa"
+                        value={draft.bg_image_url}
+                        roomId={roomId}
+                        folder="scenes"
+                        kind="stand"
+                        disabled={busyAction !== null}
+                        onChange={(nextUrl) => updateDraft('bg_image_url', nextUrl)}
                       />
-                    </label>
+                    </div>
                     <label className="space-y-1 text-xs font-semibold text-zinc-300">
                       Largura em metros
                       <input
@@ -1871,6 +1934,71 @@ export function SceneStudio({
                         >
                           Zerar
                         </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {selectedTokenV2 && (
+                    <div className="space-y-1 rounded-xl border border-sky-500/30 bg-sky-500/5 p-2.5 text-[10px] text-zinc-300">
+                      <span className="block font-bold uppercase text-sky-300">Estado V2</span>
+                      <div className="grid grid-cols-2 gap-1">
+                        <span>
+                          Escopo:{' '}
+                          <strong className="text-zinc-100">
+                            {selectedTokenV2.visibility_scope === 'gm_only'
+                              ? 'Só Mestre'
+                              : selectedTokenV2.visibility_scope === 'owner_and_gm'
+                                ? 'Dono + Mestre'
+                                : 'Público'}
+                          </strong>
+                        </span>
+                        <span>
+                          Posição:{' '}
+                          <strong
+                            className={
+                              selectedTokenV2.is_pos_locked
+                                ? 'text-amber-300'
+                                : 'text-zinc-100'
+                            }
+                          >
+                            {selectedTokenV2.is_pos_locked ? 'Travada' : 'Livre'}
+                          </strong>
+                        </span>
+                        <span>
+                          Stand:{' '}
+                          <strong className="text-zinc-100">
+                            {selectedTokenV2.stand_projected
+                              ? 'Projetado'
+                              : selectedTokenV2.stand_summoned
+                                ? 'Invocado'
+                                : 'Recolhido'}
+                          </strong>
+                        </span>
+                        {selectedTokenV2.colony_current !== null &&
+                          selectedTokenV2.colony_max !== null && (
+                            <span>
+                              Colônia:{' '}
+                              <strong className="text-purple-200">
+                                {selectedTokenV2.colony_current}/{selectedTokenV2.colony_max}
+                              </strong>
+                            </span>
+                          )}
+                        {selectedTokenV2.prop_state && (
+                          <span className="col-span-2">
+                            Estado do objeto:{' '}
+                            <strong className="text-zinc-100">
+                              {selectedTokenV2.prop_state}
+                            </strong>
+                          </span>
+                        )}
+                        {selectedTokenV2.area_shape && (
+                          <span className="col-span-2">
+                            Formato da área:{' '}
+                            <strong className="text-zinc-100">
+                              {selectedTokenV2.area_shape}
+                            </strong>
+                          </span>
+                        )}
                       </div>
                     </div>
                   )}

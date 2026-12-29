@@ -117,8 +117,8 @@ export function EntryScreen() {
             <div>
               <p className="font-semibold">Supabase não configurado</p>
               <p className="mt-0.5 text-xs text-amber-200/80">
-                Renomeie <code className="rounded bg-zinc-900 px-1 py-0.5">.env .local</code> para{' '}
-                <code className="rounded bg-zinc-900 px-1 py-0.5">.env.local</code>, confira{' '}
+                Confira o arquivo{' '}
+                <code className="rounded bg-zinc-900 px-1 py-0.5">.env.local</code>, verifique{' '}
                 <code className="rounded bg-zinc-900 px-1 py-0.5">VITE_SUPABASE_URL</code> e{' '}
                 <code className="rounded bg-zinc-900 px-1 py-0.5">VITE_SUPABASE_ANON_KEY</code> e
                 reinicie o servidor (<code className="rounded bg-zinc-900 px-1 py-0.5">npm run dev</code>).

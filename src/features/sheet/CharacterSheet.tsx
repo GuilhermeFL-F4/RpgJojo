@@ -729,6 +729,7 @@ export function CharacterSheet({
   if (showImporter) {
     return (
       <Turn2Importer
+        rulesConfig={cfg}
         onApply={handleApplyImport}
         onCancel={() => setShowImporter(false)}
       />

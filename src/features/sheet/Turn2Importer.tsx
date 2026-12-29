@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -12,10 +12,13 @@ import type {
   CharacterOptionalData,
   RankValue,
   ReflexDamage,
+  RoomRulesConfig,
   StandStatKey,
   StandStats,
   ZoneKey,
 } from '../../types';
+import { resolveRulesConfig } from '../../lib/rulesConfig';
+import { validateHumanStats } from '../../lib/rules/dice';
 import { parseTurn2Output, type Turn2ParseResult } from '../../lib/rules/turn2Parser';
 import { getBaseDamage } from '../../lib/rules/wounds';
 import { StandRadarChart } from './StandRadarChart';
@@ -27,6 +30,7 @@ export interface Turn2ApplyPayload {
 }
 
 interface Turn2ImporterProps {
+  rulesConfig?: Partial<RoomRulesConfig> | null;
   onApply: (payload: Turn2ApplyPayload) => void;
   onCancel?: () => void;
 }
@@ -80,13 +84,40 @@ const OPTIONAL_LABELS: Record<string, string> = {
   sub_stand: 'Sub-Stand / Atos',
 };
 
-function clampHumanStat(value: string): number {
+function clampHumanStat(value: string, min: number, max: number): number {
   const num = Number(value);
-  if (Number.isNaN(num)) return 0;
-  return Math.max(0, Math.min(4, Math.round(num)));
+  if (Number.isNaN(num)) return min;
+  return Math.max(min, Math.min(max, Math.round(num)));
 }
 
-export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
+function buildDefaultHumanStats(min: number, max: number, requiredSum: number) {
+  if (min <= 2 && max >= 2 && requiredSum === 6) {
+    return { fisico: 2, mente: 2, presenca: 2 };
+  }
+
+  const vals = [min, min, min];
+  let rem = Math.max(0, requiredSum - min * 3);
+  let i = 0;
+
+  while (rem > 0 && i < 100) {
+    const idx = i % 3;
+    if (vals[idx] < max) {
+      vals[idx] += 1;
+      rem -= 1;
+    }
+    i += 1;
+  }
+
+  return { fisico: vals[0], mente: vals[1], presenca: vals[2] };
+}
+
+export function Turn2Importer({ rulesConfig, onApply, onCancel }: Turn2ImporterProps) {
+  const cfg = useMemo(() => resolveRulesConfig(rulesConfig), [rulesConfig]);
+  const humanMin = cfg.human_stats_min;
+  const humanMax = cfg.human_stats_max;
+  const humanRequiredSum = cfg.human_stats_sum;
+  const initialKakugoMax = Math.min(cfg.initial_kakugo_max, cfg.kakugo_max);
+
   const [rawText, setRawText] = useState('');
   const [parseResult, setParseResult] = useState<Turn2ParseResult | null>(null);
 
@@ -97,7 +128,9 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
   const [era, setEra] = useState('');
   const [maxZone, setMaxZone] = useState<ZoneKey>('colado');
   const [reflexDamage, setReflexDamage] = useState<ReflexDamage>('sim');
-  const [humanStats, setHumanStats] = useState({ fisico: 2, mente: 2, presenca: 2 });
+  const [humanStats, setHumanStats] = useState(() =>
+    buildDefaultHumanStats(humanMin, humanMax, humanRequiredSum),
+  );
   const [stats, setStats] = useState<StandStats>(DEFAULT_STATS);
   const [statAnchors, setStatAnchors] = useState<Partial<Record<StandStatKey, string>>>({});
   const [abilityName, setAbilityName] = useState('');
@@ -106,7 +139,7 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
 
   function handleParse() {
     if (!rawText.trim()) return;
-    const result = parseTurn2Output(rawText);
+    const result = parseTurn2Output(rawText, cfg);
     setParseResult(result);
 
     setCharName(result.corePatch.char_name ?? '');
@@ -115,12 +148,15 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
     setEra(result.corePatch.era ?? '');
     setMaxZone(result.corePatch.max_zone ?? 'colado');
     setReflexDamage(result.corePatch.reflex_damage ?? 'sim');
-    setHumanStats(result.corePatch.human_stats ?? { fisico: 2, mente: 2, presenca: 2 });
+    setHumanStats(
+      result.corePatch.human_stats ??
+        buildDefaultHumanStats(humanMin, humanMax, humanRequiredSum),
+    );
     setStats(result.corePatch.stats ?? DEFAULT_STATS);
     setStatAnchors(result.corePatch.stat_anchors ?? {});
     setAbilityName(result.corePatch.main_ability_name ?? '');
     setAbilitySummary(result.corePatch.main_ability_summary ?? '');
-    setKakugo(result.detectedKakugo ?? 0);
+    setKakugo(Math.min(initialKakugoMax, Math.max(0, result.detectedKakugo ?? 0)));
   }
 
   function handleApply() {
@@ -145,10 +181,11 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
     onApply({
       corePatch,
       optionalPatch: parseResult.optionalPatch,
-      detectedKakugo: kakugo,
+      detectedKakugo: Math.min(initialKakugoMax, Math.max(0, kakugo)),
     });
   }
 
+  const humanCheck = validateHumanStats(humanStats, cfg);
   const humanSum = humanStats.fisico + humanStats.mente + humanStats.presenca;
   const detectedOptionalKeys = parseResult
     ? Object.keys(parseResult.optionalPatch).filter((k) => Boolean(OPTIONAL_LABELS[k]))
@@ -336,15 +373,17 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
           {/* Atributos Humanos + Kakugo inicial */}
           <div className="rounded-xl border border-zinc-800 bg-zinc-950/60 p-3.5">
             <div className="mb-2.5 flex items-center justify-between">
-              <span className="text-xs font-semibold text-zinc-200">Atributos Humanos (0–4)</span>
+              <span className="text-xs font-semibold text-zinc-200">
+                Atributos Humanos ({humanMin}–{humanMax})
+              </span>
               <span
                 className={`rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                  humanSum === 6
+                  humanCheck.valid
                     ? 'bg-emerald-500/15 text-emerald-300'
                     : 'bg-red-500/15 text-red-300'
                 }`}
               >
-                Soma: {humanSum}/6
+                Soma: {humanSum}/{humanRequiredSum}
               </span>
             </div>
 
@@ -356,13 +395,13 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
                   </label>
                   <input
                     type="number"
-                    min={0}
-                    max={4}
+                    min={humanMin}
+                    max={humanMax}
                     value={humanStats[key]}
                     onChange={(e) =>
                       setHumanStats((prev) => ({
                         ...prev,
-                        [key]: clampHumanStat(e.target.value),
+                        [key]: clampHumanStat(e.target.value, humanMin, humanMax),
                       }))
                     }
                     className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-sm text-zinc-100 focus:border-amber-400 focus:outline-none"
@@ -371,17 +410,29 @@ export function Turn2Importer({ onApply, onCancel }: Turn2ImporterProps) {
               ))}
 
               <div className="space-y-1">
-                <label className="block text-[11px] text-zinc-400">Kakugo Inicial</label>
+                <label className="block text-[11px] text-zinc-400">
+                  {initialKakugoMax === 0
+                    ? 'Kakugo Inicial (fixo 0)'
+                    : `Kakugo Inicial (0–${initialKakugoMax})`}
+                </label>
                 <select
-                  value={kakugo}
+                  disabled={initialKakugoMax === 0}
+                  value={Math.min(initialKakugoMax, kakugo)}
                   onChange={(e) => setKakugo(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-sm text-zinc-100 focus:border-amber-400 focus:outline-none"
+                  className="w-full rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 font-mono text-sm text-zinc-100 focus:border-amber-400 focus:outline-none disabled:opacity-60"
                 >
-                  <option value={0}>0</option>
-                  <option value={1}>1</option>
+                  {Array.from({ length: initialKakugoMax + 1 }, (_, val) => (
+                    <option key={val} value={val}>
+                      {val}
+                    </option>
+                  ))}
                 </select>
               </div>
             </div>
+
+            {!humanCheck.valid && humanCheck.error && (
+              <p className="mt-2 text-[11px] text-red-300">{humanCheck.error}</p>
+            )}
           </div>
 
           {/* 6 Status Oficiais */}

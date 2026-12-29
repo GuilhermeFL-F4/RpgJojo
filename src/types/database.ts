@@ -1,13 +1,16 @@
 import type {
+  ActionIntent,
   AuditKind,
   CharacterCoreData,
   CharacterOptionalData,
+  ClueKind,
   CombatPhase,
   DurationType,
   EntityType,
   HealthLabel,
   InitiativeStat,
   LockStatus,
+  NarrativeTagTargetKind,
   ParticipantRole,
   PocketItem,
   PromptKind,
@@ -15,10 +18,14 @@ import type {
   RevealLayer,
   RollLogTier,
   RollTier,
+  RollVisibilityScope,
   RoomMode,
+  SceneOverlayKey,
+  SecretPrepStatus,
   StandStats,
   TemplateKind,
   TurnSlotKind,
+  VisibilityScope,
   WoundSeverity,
   WoundsSchema,
   WoundsState,
@@ -383,8 +390,157 @@ export interface RollLog {
   kakugo_spent: number;
   combo_used: boolean;
   is_secret: boolean;
+  visibility_scope?: RollVisibilityScope;
+  nearby_participant_ids?: string[];
+  action_intent?: ActionIntent | null;
+  action_description?: string;
+  linked_secret_prep_id?: string | null;
+  kakugo_reason?: string;
+  gm_adjudication_note?: string;
+  complication_picked?: string | null;
   context: Record<string, unknown>;
   created_at: string;
+}
+
+export interface ActiveLocalRule {
+  title: string;
+  text: string;
+  is_public: boolean;
+}
+
+export interface StoppedTimeTarget {
+  kind: 'player' | 'enemy' | 'token';
+  id: string;
+  label?: string;
+  actions_left: number;
+}
+
+export interface RoomClue {
+  id: string;
+  kind: ClueKind;
+  title: string;
+  body: string;
+  is_public: boolean;
+  shared_with_ids?: string[];
+}
+
+export interface SecretPreparation {
+  id: string;
+  room_id: string;
+  scene_id: string | null;
+  owner_participant_id: string;
+  title: string;
+  description: string;
+  status: SecretPrepStatus;
+  linked_token_id: string | null;
+  roll_log_id: string | null;
+  created_in_mode: RoomMode;
+  gm_notes?: string;
+  is_revealed_publicly: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NarrativeTag {
+  id: string;
+  room_id: string;
+  scene_id: string | null;
+  target_kind: NarrativeTagTargetKind;
+  target_id: string | null;
+  label: string;
+  detail: string;
+  color: string;
+  dice_mod: number | null;
+  duration_label: string;
+  is_persistent: boolean;
+  visibility_scope: VisibilityScope;
+  owner_participant_id: string | null;
+  created_by_role: ParticipantRole;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface BoardV2RoomState {
+  global_move_locked: boolean;
+  mystery_move_budget_meters: number;
+  combat_move_zone_limit: number;
+  proximity_reveal_meters: number;
+  scene_overlay: SceneOverlayKey;
+  active_local_rule: ActiveLocalRule | null;
+  stopped_time_target: StoppedTimeTarget | null;
+  clues_board: RoomClue[];
+}
+
+export interface BoardV2CombatState {
+  secret_main_action_used: boolean;
+  secret_mystery_acted_ids: string[];
+  i_acted_secretly_in_mystery: boolean;
+  mystery_move_used_by: Record<string, number>;
+}
+
+export interface SceneTokenV2
+  extends Omit<
+    Partial<SceneToken>,
+    | 'id'
+    | 'scene_id'
+    | 'entity_type'
+    | 'ref_id'
+    | 'label'
+    | 'icon_key'
+    | 'image_url'
+    | 'color'
+    | 'x_pct'
+    | 'y_pct'
+    | 'w_pct'
+    | 'h_pct'
+    | 'zone_override'
+    | 'reveal_layer'
+    | 'is_pickable'
+    | 'layer_1'
+    | 'layer_2'
+    | 'layer_3'
+  > {
+  id: string;
+  scene_id: string;
+  entity_type: SceneToken['entity_type'];
+  ref_id: string | null;
+  label: string;
+  icon_key: string | null;
+  image_url: string | null;
+  color: string | null;
+  x_pct: number;
+  y_pct: number;
+  w_pct: number;
+  h_pct: number;
+  zone_override: ZoneKey | null;
+  reveal_layer: number;
+  is_pickable: boolean;
+  layer_1: string;
+  layer_2: string;
+  layer_3: string;
+  visibility_scope: VisibilityScope;
+  owner_participant_id: string | null;
+  stand_summoned: boolean;
+  stand_projected: boolean;
+  stand_x_pct: number | null;
+  stand_y_pct: number | null;
+  colony_current: number | null;
+  colony_max: number | null;
+  is_pos_locked: boolean;
+  prop_state: string;
+  area_shape: 'rect' | 'circle' | string;
+}
+
+export interface BoardV2Overlay {
+  private_seq: number;
+  room_v2: BoardV2RoomState;
+  secret_preparations: SecretPreparation[];
+  narrative_tags: NarrativeTag[];
+  tokens_v2: SceneTokenV2[];
+  secret_prompts: Prompt[];
+  secret_rolls: RollLog[];
+  combat_v2: BoardV2CombatState;
 }
 
 export interface TestRequestPayload {

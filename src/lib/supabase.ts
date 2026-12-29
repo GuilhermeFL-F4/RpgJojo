@@ -1,6 +1,10 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
+  ActionIntent,
   AuthSession,
+  BoardV2CombatState,
+  BoardV2Overlay,
+  BoardV2RoomState,
   Character,
   CharacterCoreData,
   CharacterOptionalData,
@@ -12,6 +16,7 @@ import type {
   InitiativeStat,
   KakugoMode,
   LockStatus,
+  NarrativeTag,
   PocketItem,
   Prompt,
   PromptStatus,
@@ -26,6 +31,8 @@ import type {
   RulePreset,
   Scene,
   SceneToken,
+  SceneTokenV2,
+  SecretPreparation,
   TestRequestPayload,
   WhisperCluePayload,
   WoundSeverity,
@@ -133,6 +140,42 @@ export type SpendKakugoResult =
   | { mode: 'sacrifice_action' | 'last_breath'; kakugo_left: number; wounds: WoundsState };
 
 export type SessionCreds = Pick<AuthSession, 'room_code' | 'session_token'>;
+
+export type {
+  BoardV2CombatState,
+  BoardV2Overlay,
+  BoardV2RoomState,
+  SceneTokenV2,
+};
+
+export interface RoomModeCleanupOptions {
+  clear_turn_order?: boolean;
+  clear_light_wounds?: boolean;
+  clear_scene_conditions?: boolean;
+  clear_non_persistent_tags?: boolean;
+}
+
+export interface SecretActionRollResult {
+  id?: string;
+  is_secret?: boolean;
+  visibility_scope?: string;
+  tier?: string;
+  status?: string;
+  roll?: RollLog;
+  secret_preparation?: SecretPreparation;
+  marker_token_id?: string | null;
+}
+
+export interface RollAdjudicationActions {
+  note?: string;
+  complication_picked?: string | null;
+  wound_severity?: WoundSeverity;
+  target_type?: 'character' | 'token';
+  target_id?: string;
+  narrative_tag?: Record<string, unknown>;
+  tension_delta?: number;
+  refund_kakugo_participant_id?: string;
+}
 
 export const api = {
   // ---------------------------------------------------------------------------
@@ -710,6 +753,333 @@ export const api = {
     return callRpc<Record<string, unknown>>('export_room_backup', {
       p_room_code: creds.room_code,
       p_session_token: creds.session_token,
+    });
+  },
+
+  // ---------------------------------------------------------------------------
+  // BLOCO V2 — Overlay, movimento validado, segredos e tags (004_board_v2)
+  // ---------------------------------------------------------------------------
+  getBoardV2Overlay(creds: SessionCreds): Promise<BoardV2Overlay> {
+    return callRpc<BoardV2Overlay>('get_board_v2_overlay', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+    });
+  },
+
+  moveTokenV2(
+    creds: SessionCreds,
+    params: {
+      tokenId: string;
+      xPct: number;
+      yPct: number;
+      zonesMoved?: number;
+    },
+  ): Promise<{ id: string; x_pct: number; y_pct: number; mystery_move_used: number }> {
+    return callRpc('move_token_v2', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_token_id: params.tokenId,
+      p_x_pct: params.xPct,
+      p_y_pct: params.yPct,
+      p_zones_moved: params.zonesMoved ?? 1,
+      p_meters_moved: null,
+    });
+  },
+
+  gmAdjudgeSecretUse(
+    creds: SessionCreds,
+    params: {
+      promptId: string;
+      verdict: 'makes_sense' | 'narrative_only' | 'no_sense';
+      bonusDice?: number;
+      consumePrep?: boolean;
+      revealPublicly?: boolean;
+      gmNote?: string;
+    },
+  ): Promise<Prompt> {
+    return callRpc<Prompt>('gm_adjudge_secret_use', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_prompt_id: params.promptId,
+      p_verdict: params.verdict,
+      p_bonus_dice: params.bonusDice ?? 1,
+      p_consume_prep: params.consumePrep ?? true,
+      p_reveal_publicly: params.revealPublicly ?? false,
+      p_gm_note: params.gmNote ?? '',
+    });
+  },
+
+  gmUpsertSecretMarker(
+    creds: SessionCreds,
+    marker: Record<string, unknown>,
+  ): Promise<SceneTokenV2> {
+    return callRpc<SceneTokenV2>('gm_upsert_secret_marker', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_marker: marker,
+    });
+  },
+
+  gmUpsertNarrativeTag(
+    creds: SessionCreds,
+    tag: Partial<NarrativeTag> & Record<string, unknown>,
+  ): Promise<NarrativeTag> {
+    return callRpc<NarrativeTag>('gm_upsert_narrative_tag', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_tag: tag,
+    });
+  },
+
+  gmDeleteNarrativeTag(
+    creds: SessionCreds,
+    tagId: string,
+  ): Promise<{ deleted: string }> {
+    return callRpc<{ deleted: string }>('gm_delete_narrative_tag', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_tag_id: tagId,
+    });
+  },
+
+  gmUpdateRoomV2(
+    creds: SessionCreds,
+    patch: Partial<BoardV2RoomState> & { settings?: Partial<RoomSettings> },
+  ): Promise<BoardV2RoomState> {
+    return callRpc<BoardV2RoomState>('gm_update_room_v2', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_patch: patch,
+    });
+  },
+
+  gmEditPlayerQuick(
+    creds: SessionCreds,
+    targetParticipantId: string,
+    patch: Record<string, unknown>,
+  ): Promise<Character> {
+    return callRpc<Character>('gm_edit_player_quick', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_target_participant_id: targetParticipantId,
+      p_patch: patch,
+    });
+  },
+
+  pollPrivateSync(creds: SessionCreds): Promise<{ private_seq: number }> {
+    return callRpc<{ private_seq: number }>('poll_private_sync', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+    });
+  },
+
+  gmSetRoomModeV2(
+    creds: SessionCreds,
+    nextMode: RoomMode,
+    cleanup: RoomModeCleanupOptions = {},
+  ): Promise<{ mode: RoomMode }> {
+    return callRpc<{ mode: RoomMode }>('gm_set_room_mode_v2', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_next_mode: nextMode,
+      p_cleanup: cleanup,
+    });
+  },
+
+  gmResetMysteryBeat(
+    creds: SessionCreds,
+    clearActed = true,
+  ): Promise<{ ok: boolean }> {
+    return callRpc<{ ok: boolean }>('gm_reset_mystery_beat', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_clear_acted: clearActed,
+    });
+  },
+
+  gmGrantItemToPlayer(
+    creds: SessionCreds,
+    targetParticipantId: string,
+    item: PocketItem,
+    silent = false,
+  ): Promise<{ granted: PocketItem; silent: boolean }> {
+    return callRpc<{ granted: PocketItem; silent: boolean }>('gm_grant_item_to_player', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_target_participant_id: targetParticipantId,
+      p_item: item,
+      p_silent: silent,
+    });
+  },
+
+  gmAdjudicateRoll(
+    creds: SessionCreds,
+    rollId: string,
+    actions: RollAdjudicationActions,
+  ): Promise<RollLog> {
+    return callRpc<RollLog>('gm_adjudicate_roll', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_roll_id: rollId,
+      p_actions: actions,
+    });
+  },
+
+  playerMoveOwnStand(
+    creds: SessionCreds,
+    params: {
+      summoned: boolean;
+      projected: boolean;
+      standXPct?: number | null;
+      standYPct?: number | null;
+    },
+  ): Promise<{
+    id: string;
+    stand_summoned: boolean;
+    stand_projected: boolean;
+    stand_x_pct: number | null;
+    stand_y_pct: number | null;
+  }> {
+    return callRpc('player_move_own_stand', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_summoned: params.summoned,
+      p_projected: params.projected,
+      p_stand_x_pct: params.standXPct ?? null,
+      p_stand_y_pct: params.standYPct ?? null,
+    });
+  },
+
+  playerSubmitSecretAction(
+    creds: SessionCreds,
+    params: {
+      title: string;
+      description?: string;
+      createMarker?: boolean;
+      xPct?: number | null;
+      yPct?: number | null;
+      statHint?: string | null;
+    },
+  ): Promise<Prompt> {
+    return callRpc<Prompt>('player_submit_secret_action', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_title: params.title,
+      p_description: params.description ?? '',
+      p_create_marker: params.createMarker ?? false,
+      p_x_pct: params.xPct ?? null,
+      p_y_pct: params.yPct ?? null,
+      p_stat_hint: params.statHint ?? null,
+    });
+  },
+
+  gmResolveSecretAction(
+    creds: SessionCreds,
+    params: {
+      promptId: string;
+      decision: 'deny' | 'accept_direct' | 'require_roll';
+      options?: Record<string, unknown>;
+    },
+  ): Promise<{
+    prompt: Prompt;
+    secret_preparation?: SecretPreparation | null;
+    marker_token_id?: string | null;
+  }> {
+    return callRpc('gm_resolve_secret_action', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_prompt_id: params.promptId,
+      p_decision: params.decision,
+      p_options: params.options ?? {},
+    });
+  },
+
+  playerRollSecretAction(
+    creds: SessionCreds,
+    promptId: string,
+  ): Promise<SecretActionRollResult> {
+    return callRpc<SecretActionRollResult>('player_roll_secret_action', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_prompt_id: promptId,
+    });
+  },
+
+  playerProposeSecretUse(
+    creds: SessionCreds,
+    params: {
+      secretPrepId: string;
+      actionIntent: Exclude<ActionIntent, 'secret' | 'reaction'>;
+      actionDescription: string;
+      connectionExplanation: string;
+      statUsed?: string | null;
+      baseDice?: number;
+      modifier?: number;
+      useCombo?: boolean;
+    },
+  ): Promise<Prompt> {
+    return callRpc<Prompt>('player_propose_secret_use', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_secret_prep_id: params.secretPrepId,
+      p_action_intent: params.actionIntent,
+      p_action_description: params.actionDescription,
+      p_connection_explanation: params.connectionExplanation,
+      p_stat_used: params.statUsed ?? null,
+      p_base_dice: params.baseDice ?? 2,
+      p_modifier: params.modifier ?? 0,
+      p_use_combo: params.useCombo ?? false,
+    });
+  },
+
+  playerRollAdjudgedSecretUse(
+    creds: SessionCreds,
+    promptId: string,
+  ): Promise<RollLog> {
+    return callRpc<RollLog>('player_roll_adjudged_secret_use', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_prompt_id: promptId,
+    });
+  },
+
+  playerExecuteTurnAction(
+    creds: SessionCreds,
+    params: {
+      actionIntent: Exclude<ActionIntent, 'secret' | 'reaction'>;
+      actionDescription: string;
+      statUsed?: string | null;
+      baseDice?: number;
+      modifier?: number;
+      useCombo?: boolean;
+    },
+  ): Promise<RollLog> {
+    return callRpc<RollLog>('player_execute_turn_action', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_action_intent: params.actionIntent,
+      p_action_description: params.actionDescription,
+      p_stat_used: params.statUsed ?? null,
+      p_base_dice: params.baseDice ?? 2,
+      p_modifier: params.modifier ?? 0,
+      p_use_combo: params.useCombo ?? false,
+    });
+  },
+
+  playerSpendKakugoV2(
+    creds: SessionCreds,
+    params: {
+      mode: KakugoMode;
+      reason: string;
+      rollId?: string | null;
+    },
+  ): Promise<SpendKakugoResult> {
+    return callRpc<SpendKakugoResult>('player_spend_kakugo_v2', {
+      p_room_code: creds.room_code,
+      p_session_token: creds.session_token,
+      p_mode: params.mode,
+      p_reason: params.reason,
+      p_roll_id: params.rollId ?? null,
     });
   },
 };

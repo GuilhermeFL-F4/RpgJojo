@@ -4,6 +4,7 @@ interface StandRadarChartProps {
   stats: StandStats;
   anchors?: Partial<Record<StandStatKey, string>>;
   compact?: boolean;
+  color?: string;
 }
 
 const AXES: Array<{ key: StandStatKey; label: string; angleDeg: number }> = [
@@ -47,7 +48,12 @@ function buildPolygonPoints(radii: number[]): string {
   }).join(' ');
 }
 
-export function StandRadarChart({ stats, anchors, compact = false }: StandRadarChartProps) {
+export function StandRadarChart({
+  stats,
+  anchors,
+  compact = false,
+  color = '#fbbf24',
+}: StandRadarChartProps) {
   const valueRadii = AXES.map((axis) => {
     const rank = stats[axis.key];
     return (RANK_LEVEL[rank] / 5) * MAX_R;
@@ -97,8 +103,9 @@ export function StandRadarChart({ stats, anchors, compact = false }: StandRadarC
         {/* Polígono do Stand */}
         <polygon
           points={dataPolygon}
-          fill="rgba(251, 191, 36, 0.22)"
-          stroke="#fbbf24"
+          fill={color}
+          fillOpacity={0.22}
+          stroke={color}
           strokeWidth={2}
           strokeLinejoin="round"
           strokeDasharray={hasUnknown ? '5 4' : undefined}
@@ -128,7 +135,7 @@ export function StandRadarChart({ stats, anchors, compact = false }: StandRadarC
                 cx={pt.x}
                 cy={pt.y}
                 r={isUnknown ? 4 : 3.5}
-                fill={isInf ? '#c084fc' : isUnknown ? '#71717a' : '#fbbf24'}
+                fill={isInf ? '#c084fc' : isUnknown ? '#71717a' : color}
                 stroke="#09090b"
                 strokeWidth={1.5}
               >

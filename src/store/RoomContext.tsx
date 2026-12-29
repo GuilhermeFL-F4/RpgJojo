@@ -10,7 +10,13 @@ import {
 } from 'react';
 import type { AuthSession, RoomEvent, RoomFxPayload, RoomSnapshot } from '../types';
 import { clearSession, loadSession, saveSession } from '../lib/session';
-import { api, isSupabaseConfigured, RpcError, supabase } from '../lib/supabase';
+import {
+  api,
+  isSupabaseConfigured,
+  RpcError,
+  supabase,
+  type BoardV2Overlay,
+} from '../lib/supabase';
 
 export type RealtimeStatus = 'connecting' | 'connected' | 'disconnected' | 'error';
 
@@ -33,6 +39,7 @@ export interface JoinRoomInput {
 interface RoomContextValue {
   session: AuthSession | null;
   snapshot: RoomSnapshot | null;
+  overlay: BoardV2Overlay | null;
   realtimeStatus: RealtimeStatus;
   lastFx: RoomFxPayload | null;
   isBootstrapping: boolean;
@@ -42,7 +49,9 @@ interface RoomContextValue {
   joinRoom: (input: JoinRoomInput) => Promise<boolean>;
   leaveRoom: () => void;
   refreshSnapshot: (silent?: boolean) => Promise<void>;
+  refreshOverlay: (silent?: boolean) => Promise<void>;
   setSnapshot: (next: RoomSnapshot) => void;
+  setOverlay: (next: BoardV2Overlay | null) => void;
   clearError: () => void;
   clearLastFx: () => void;
 }
@@ -52,6 +61,7 @@ const RoomContext = createContext<RoomContextValue | null>(null);
 export function RoomProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<AuthSession | null>(null);
   const [snapshot, setSnapshot] = useState<RoomSnapshot | null>(null);
+  const [overlay, setOverlay] = useState<BoardV2Overlay | null>(null);
   const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('disconnected');
   const [lastFx, setLastFx] = useState<RoomFxPayload | null>(null);
   const [isBootstrapping, setIsBootstrapping] = useState(true);
@@ -59,7 +69,13 @@ export function RoomProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   const sessionRef = useRef<AuthSession | null>(null);
+  const privateSeqRef = useRef<number | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
+
+  const applyOverlay = useCallback((next: BoardV2Overlay | null) => {
+    privateSeqRef.current = next ? next.private_seq : null;
+    setOverlay(next);
+  }, []);
 
   useEffect(() => {
     sessionRef.current = session;
@@ -67,6 +83,14 @@ export function RoomProvider({ children }: { children: ReactNode }) {
 
   const clearError = useCallback(() => setError(null), []);
   const clearLastFx = useCallback(() => setLastFx(null), []);
+
+  const handleUnauthorized = useCallback(() => {
+    clearSession();
+    setSession(null);
+    setSnapshot(null);
+    applyOverlay(null);
+    setError('Sua sessão expirou ou foi resetada pelo Mestre. Entre novamente.');
+  }, [applyOverlay]);
 
   const leaveRoom = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -76,38 +100,70 @@ export function RoomProvider({ children }: { children: ReactNode }) {
     clearSession();
     setSession(null);
     setSnapshot(null);
+    applyOverlay(null);
     setLastFx(null);
     setError(null);
     setRealtimeStatus('disconnected');
-  }, []);
+  }, [applyOverlay]);
 
-  const refreshSnapshot = useCallback(async (silent = false) => {
-    const active = sessionRef.current;
-    if (!active) return;
+  const refreshOverlay = useCallback(
+    async (silent = true) => {
+      const active = sessionRef.current;
+      if (!active) return;
 
-    if (!silent) setIsLoading(true);
-    try {
-      const next = await api.getRoomSnapshot({
-        room_code: active.room_code,
-        session_token: active.session_token,
-      });
-      setSnapshot(next);
-      setError(null);
-    } catch (err) {
-      if (err instanceof RpcError && err.code.includes('UNAUTHORIZED')) {
-        clearSession();
-        setSession(null);
-        setSnapshot(null);
-        setError('Sua sessão expirou ou foi resetada pelo Mestre. Entre novamente.');
-        return;
+      try {
+        const nextOverlay = await api.getBoardV2Overlay({
+          room_code: active.room_code,
+          session_token: active.session_token,
+        });
+        if (sessionRef.current?.session_token !== active.session_token) return;
+        applyOverlay(nextOverlay);
+      } catch (err) {
+        if (err instanceof RpcError && err.code.includes('UNAUTHORIZED')) {
+          handleUnauthorized();
+          return;
+        }
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Erro ao atualizar o estado V2 da sala.');
+        }
       }
-      if (!silent) {
-        setError(err instanceof Error ? err.message : 'Erro ao atualizar a sala.');
+    },
+    [applyOverlay, handleUnauthorized],
+  );
+
+  const refreshSnapshot = useCallback(
+    async (silent = false) => {
+      const active = sessionRef.current;
+      if (!active) return;
+
+      if (!silent) setIsLoading(true);
+      try {
+        const creds = {
+          room_code: active.room_code,
+          session_token: active.session_token,
+        };
+        const [nextSnap, nextOverlay] = await Promise.all([
+          api.getRoomSnapshot(creds),
+          api.getBoardV2Overlay(creds),
+        ]);
+        if (sessionRef.current?.session_token !== active.session_token) return;
+        setSnapshot(nextSnap);
+        applyOverlay(nextOverlay);
+        setError(null);
+      } catch (err) {
+        if (err instanceof RpcError && err.code.includes('UNAUTHORIZED')) {
+          handleUnauthorized();
+          return;
+        }
+        if (!silent) {
+          setError(err instanceof Error ? err.message : 'Erro ao atualizar a sala.');
+        }
+      } finally {
+        if (!silent) setIsLoading(false);
       }
-    } finally {
-      if (!silent) setIsLoading(false);
-    }
-  }, []);
+    },
+    [applyOverlay, handleUnauthorized],
+  );
 
   const scheduleRefresh = useCallback(() => {
     if (debounceTimerRef.current !== null) {
@@ -135,15 +191,20 @@ export function RoomProvider({ children }: { children: ReactNode }) {
           code: saved.room_code,
           sessionToken: saved.session_token,
         });
-        const snap = await api.getRoomSnapshot({
+        const creds = {
           room_code: reconnected.room_code,
           session_token: reconnected.session_token,
-        });
+        };
+        const [snap, nextOverlay] = await Promise.all([
+          api.getRoomSnapshot(creds),
+          api.getBoardV2Overlay(creds),
+        ]);
 
         if (cancelled) return;
         saveSession(reconnected);
         setSession(reconnected);
         setSnapshot(snap);
+        applyOverlay(nextOverlay);
         setError(null);
       } catch (err) {
         if (cancelled) return;
@@ -170,7 +231,7 @@ export function RoomProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
-  // Assinatura Realtime exclusiva em public.room_events
+  // Assinatura Realtime exclusiva em public.room_events + fallback temporário para overlay privado
   useEffect(() => {
     if (!session || !supabase) {
       setRealtimeStatus('disconnected');
@@ -214,7 +275,32 @@ export function RoomProvider({ children }: { children: ReactNode }) {
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
 
+    // Sincronização privada leve via poll_private_sync: só busca o overlay completo quando private_seq mudar
+    const privatePollId = window.setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      const active = sessionRef.current;
+      if (!active) return;
+
+      void api
+        .pollPrivateSync({
+          room_code: active.room_code,
+          session_token: active.session_token,
+        })
+        .then((res) => {
+          if (sessionRef.current?.session_token !== active.session_token) return;
+          if (privateSeqRef.current === null || res.private_seq !== privateSeqRef.current) {
+            void refreshOverlay(true);
+          }
+        })
+        .catch((err) => {
+          if (err instanceof RpcError && err.code.includes('UNAUTHORIZED')) {
+            handleUnauthorized();
+          }
+        });
+    }, 3500);
+
     return () => {
+      window.clearInterval(privatePollId);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       if (debounceTimerRef.current !== null) {
         window.clearTimeout(debounceTimerRef.current);
@@ -224,66 +310,83 @@ export function RoomProvider({ children }: { children: ReactNode }) {
         void supabase.removeChannel(channel);
       }
     };
-  }, [session?.room_id, refreshSnapshot, scheduleRefresh]);
+  }, [session?.room_id, refreshSnapshot, refreshOverlay, scheduleRefresh, handleUnauthorized]);
 
-  const createRoom = useCallback(async (input: CreateRoomInput): Promise<boolean> => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const auth = await api.createRoom({
-        code: input.code.trim().toUpperCase(),
-        name: input.name.trim(),
-        gmNick: input.gmNick.trim(),
-        gmPin: input.gmPin.trim(),
-        presetKey: input.presetKey,
-      });
-      const snap = await api.getRoomSnapshot({
-        room_code: auth.room_code,
-        session_token: auth.session_token,
-      });
-      saveSession(auth);
-      setSession(auth);
-      setSnapshot(snap);
-      return true;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao criar a sala.');
-      return false;
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
+  const createRoom = useCallback(
+    async (input: CreateRoomInput): Promise<boolean> => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const auth = await api.createRoom({
+          code: input.code.trim().toUpperCase(),
+          name: input.name.trim(),
+          gmNick: input.gmNick.trim(),
+          gmPin: input.gmPin.trim(),
+          presetKey: input.presetKey,
+        });
+        const creds = {
+          room_code: auth.room_code,
+          session_token: auth.session_token,
+        };
+        const [snap, nextOverlay] = await Promise.all([
+          api.getRoomSnapshot(creds),
+          api.getBoardV2Overlay(creds),
+        ]);
+        saveSession(auth);
+        setSession(auth);
+        setSnapshot(snap);
+        applyOverlay(nextOverlay);
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Erro ao criar a sala.');
+        return false;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [applyOverlay],
+  );
 
-  const joinRoom = useCallback(async (input: JoinRoomInput): Promise<boolean> => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const auth = await api.joinOrReconnectRoom({
-        code: input.code.trim().toUpperCase(),
-        nick: input.asGm ? null : input.nick?.trim() || null,
-        pin: input.pin?.trim() || null,
-        asGm: Boolean(input.asGm),
-        color: input.color,
-      });
-      const snap = await api.getRoomSnapshot({
-        room_code: auth.room_code,
-        session_token: auth.session_token,
-      });
-      saveSession(auth);
-      setSession(auth);
-      setSnapshot(snap);
-      return true;
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao entrar na sala.');
-      return false;
-    } finally {
-      setIsLoading(false);
-    }
-  }, []);
+  const joinRoom = useCallback(
+    async (input: JoinRoomInput): Promise<boolean> => {
+      setIsLoading(true);
+      setError(null);
+      try {
+        const auth = await api.joinOrReconnectRoom({
+          code: input.code.trim().toUpperCase(),
+          nick: input.asGm ? null : input.nick?.trim() || null,
+          pin: input.pin?.trim() || null,
+          asGm: Boolean(input.asGm),
+          color: input.color,
+        });
+        const creds = {
+          room_code: auth.room_code,
+          session_token: auth.session_token,
+        };
+        const [snap, nextOverlay] = await Promise.all([
+          api.getRoomSnapshot(creds),
+          api.getBoardV2Overlay(creds),
+        ]);
+        saveSession(auth);
+        setSession(auth);
+        setSnapshot(snap);
+        applyOverlay(nextOverlay);
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Erro ao entrar na sala.');
+        return false;
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [applyOverlay],
+  );
 
   const value = useMemo<RoomContextValue>(
     () => ({
       session,
       snapshot,
+      overlay,
       realtimeStatus,
       lastFx,
       isBootstrapping,
@@ -293,13 +396,16 @@ export function RoomProvider({ children }: { children: ReactNode }) {
       joinRoom,
       leaveRoom,
       refreshSnapshot,
+      refreshOverlay,
       setSnapshot,
+      setOverlay: applyOverlay,
       clearError,
       clearLastFx,
     }),
     [
       session,
       snapshot,
+      overlay,
       realtimeStatus,
       lastFx,
       isBootstrapping,
@@ -309,6 +415,8 @@ export function RoomProvider({ children }: { children: ReactNode }) {
       joinRoom,
       leaveRoom,
       refreshSnapshot,
+      refreshOverlay,
+      applyOverlay,
       clearError,
       clearLastFx,
     ],

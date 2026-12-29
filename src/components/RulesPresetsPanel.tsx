@@ -239,13 +239,9 @@ export function RulesPresetsPanel({
       ...prev,
       default_token_visibility: {
         ...prev.default_token_visibility,
-        [key]: !prev.default_token_visibility[fieldKeySafe(key)],
+        [key]: !prev.default_token_visibility[key],
       },
     }));
-  }
-
-  function fieldKeySafe<T extends string>(key: T): T {
-    return key;
   }
 
   async function handleSaveRules() {

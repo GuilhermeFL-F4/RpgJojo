@@ -339,5 +339,12 @@ export function getTierMeta(
         description: 'Enviada apenas para o Mestre.',
         tone: 'muted',
       };
+    case 'blind':
+      return {
+        label: 'Rolagem Cega',
+        shortLabel: '??',
+        description: 'Resultado visível apenas para o Mestre.',
+        tone: 'muted',
+      };
   }
 }

@@ -23,18 +23,18 @@ import {
   Wifi,
   WifiOff,
   Wrench,
-  X,
 } from 'lucide-react';
-import type {
-  AllySummary,
-  Character,
-  CharacterVisibility,
-  HealthLabel,
-  LockStatus,
-  Room,
-  RoomRulesConfig,
-  RoomSettings,
-  SceneToken,
+import {
+  DEFAULT_CHAR_VISIBILITY,
+  type AllySummary,
+  type Character,
+  type CharacterVisibility,
+  type HealthLabel,
+  type LockStatus,
+  type Room,
+  type RoomRulesConfig,
+  type RoomSettings,
+  type SceneToken,
 } from '../types';
 import { resolveRulesConfig } from '../lib/rulesConfig';
 import { api, type CharacterPatch } from '../lib/supabase';
@@ -47,7 +47,7 @@ import {
 } from '../lib/rules/wounds';
 import { useRoom } from '../store/RoomContext';
 import { CharacterSheet } from '../features/sheet/CharacterSheet';
-import { SceneBoard } from '../features/map/SceneBoard';
+import { BoardPage } from '../features/board/BoardPage';
 import { SceneStudio } from '../features/studio/SceneStudio';
 import { RulesPresetsPanel } from './RulesPresetsPanel';
 import {
@@ -65,6 +65,7 @@ type InspectRef =
   | { kind: 'character'; characterId: string };
 
 const GM_MODE_STORAGE_KEY = 'stand_vtt_gm_interface_mode';
+const GM_ONLY_VIEWS: ReadonlySet<ShellView> = new Set<ShellView>(['studio', 'rules']);
 
 const MODE_LABELS = {
   roleplay: 'Roleplay',
@@ -155,11 +156,13 @@ export function LobbyShell() {
   const {
     session,
     snapshot,
+    overlay,
     realtimeStatus,
     isLoading,
     leaveRoom,
     refreshSnapshot,
     setSnapshot,
+    setOverlay,
     error,
   } = useRoom();
 
@@ -170,13 +173,13 @@ export function LobbyShell() {
   const [savingSettingKey, setSavingSettingKey] = useState<keyof RoomSettings | null>(null);
   const [quickLockId, setQuickLockId] = useState<string | null>(null);
   const [isCreatingGmpc, setIsCreatingGmpc] = useState(false);
-  const [splitRulesOpen, setSplitRulesOpen] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [inspectRef, setInspectRef] = useState<InspectRef | null>(null);
   const [inspectAsPlayer, setInspectAsPlayer] = useState(false);
   const [savingVisibilityId, setSavingVisibilityId] = useState<string | null>(null);
   const [visibilityError, setVisibilityError] = useState<string | null>(null);
+  const [savingGlobalLock, setSavingGlobalLock] = useState(false);
 
   useEffect(() => {
     if (!copied) return;
@@ -300,14 +303,13 @@ export function LobbyShell() {
     setGmMode(next);
     saveGmInterfaceMode(next);
     setActionError(null);
-    setSplitRulesOpen(false);
     setInspectRef(null);
     setInspectAsPlayer(false);
     setVisibilityError(null);
     if (next === 'player') {
       setSelectedCharId(null);
+      setView((current) => (GM_ONLY_VIEWS.has(current) ? 'main' : current));
     }
-    setView('main');
   }
 
   async function handleCopyCode() {
@@ -362,10 +364,106 @@ export function LobbyShell() {
         ? updated
         : snapshot.my_character;
 
+    const showHealth = snapshot.room.settings.show_ally_health;
+    const nextAllySummaries = snapshot.ally_summaries.map((ally) => {
+      if (ally.character_id !== updated.id && ally.participant_id !== updated.participant_id) {
+        return ally;
+      }
+
+      const vis = updated.visibility_config ?? ally.visibility ?? DEFAULT_CHAR_VISIBILITY;
+      const canShow = (flag: boolean) => vis.inspectable && flag;
+      const portrait =
+        typeof updated.optional_data.portrait_url === 'string'
+          ? updated.optional_data.portrait_url
+          : null;
+      const standArt =
+        typeof updated.optional_data.stand_art_url === 'string'
+          ? updated.optional_data.stand_art_url
+          : null;
+      const bio =
+        typeof updated.optional_data.bio === 'string' ? updated.optional_data.bio : null;
+      const appearance =
+        typeof updated.optional_data.appearance === 'string'
+          ? updated.optional_data.appearance
+          : null;
+
+      return {
+        ...ally,
+        ...(updated.visibility_config
+          ? { inspectable: vis.inspectable, visibility: vis }
+          : {}),
+        char_name: canShow(vis.show_char_name) ? updated.core_data.char_name || null : null,
+        stand_name: canShow(vis.show_stand_name) ? updated.core_data.stand_name || null : null,
+        portrait_url: canShow(vis.show_portrait) ? portrait : null,
+        ...(ally.stand_art_url !== undefined || updated.visibility_config
+          ? { stand_art_url: canShow(vis.show_stand_art) ? standArt : null }
+          : {}),
+        health_state:
+          showHealth && canShow(vis.show_health) ? getHealthLabel(updated.wounds) : null,
+        ...(ally.wounds !== undefined || updated.visibility_config
+          ? { wounds: showHealth && canShow(vis.show_detailed_wounds) ? updated.wounds : null }
+          : {}),
+        ...(ally.human_stats !== undefined || updated.visibility_config
+          ? { human_stats: canShow(vis.show_human_stats) ? updated.core_data.human_stats : null }
+          : {}),
+        ...(ally.stand_stats !== undefined || updated.visibility_config
+          ? { stand_stats: canShow(vis.show_stand_stats) ? { ...updated.core_data.stats } : null }
+          : {}),
+        ...(ally.morphology !== undefined || updated.visibility_config
+          ? {
+              morphology: canShow(vis.show_stand_stats)
+                ? updated.core_data.morphology || null
+                : null,
+            }
+          : {}),
+        ...(ally.era !== undefined || updated.visibility_config
+          ? { era: canShow(vis.show_stand_stats) ? updated.core_data.era || null : null }
+          : {}),
+        ...(ally.max_zone !== undefined || updated.visibility_config
+          ? {
+              max_zone: canShow(vis.show_stand_stats)
+                ? updated.core_data.max_zone || null
+                : null,
+            }
+          : {}),
+        ...(ally.reflex_damage !== undefined || updated.visibility_config
+          ? {
+              reflex_damage: canShow(vis.show_stand_stats)
+                ? updated.core_data.reflex_damage || null
+                : null,
+            }
+          : {}),
+        ...(ally.base_damage !== undefined || updated.visibility_config
+          ? { base_damage: canShow(vis.show_stand_stats) ? updated.core_data.base_damage : null }
+          : {}),
+        ...(ally.main_ability_name !== undefined || updated.visibility_config
+          ? {
+              main_ability_name: canShow(vis.show_ability)
+                ? updated.core_data.main_ability_name || null
+                : null,
+            }
+          : {}),
+        ...(ally.main_ability_summary !== undefined || updated.visibility_config
+          ? {
+              main_ability_summary: canShow(vis.show_ability)
+                ? updated.core_data.main_ability_summary || null
+                : null,
+            }
+          : {}),
+        ...(ally.bio !== undefined || updated.visibility_config
+          ? { bio: canShow(vis.show_bio) ? bio : null }
+          : {}),
+        ...(ally.appearance !== undefined || updated.visibility_config
+          ? { appearance: canShow(vis.show_bio) ? appearance : null }
+          : {}),
+      };
+    });
+
     setSnapshot({
       ...snapshot,
       my_character: nextMy,
       all_characters: nextAll,
+      ally_summaries: nextAllySummaries,
     });
   }
 
@@ -458,6 +556,26 @@ export function LobbyShell() {
       setActionError(err instanceof Error ? err.message : 'Erro ao atualizar configuração da sala.');
     } finally {
       setSavingSettingKey(null);
+    }
+  }
+
+  async function handleToggleGlobalMoveLock() {
+    if (!isGm || savingGlobalLock || !overlay) return;
+    setSavingGlobalLock(true);
+    setActionError(null);
+    try {
+      const updatedRoomV2 = await api.gmUpdateRoomV2(creds, {
+        global_move_locked: !overlay.room_v2.global_move_locked,
+      });
+      setOverlay({ ...overlay, room_v2: updatedRoomV2 });
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao alterar trava global de movimento.',
+      );
+    } finally {
+      setSavingGlobalLock(false);
     }
   }
 
@@ -556,10 +674,10 @@ export function LobbyShell() {
             <Settings2 className="h-4 w-4 text-amber-400" />
             Opções Rápidas da Sala
           </h2>
-          {isGm && effectiveMode === 'split' && (
+          {isGm && effectiveMode === 'split' && compact && (
             <button
               type="button"
-              onClick={() => setSplitRulesOpen(true)}
+              onClick={() => setView('rules')}
               className="inline-flex items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] font-semibold text-amber-300 transition hover:bg-amber-500/20"
             >
               <SlidersHorizontal className="h-3 w-3" />
@@ -596,6 +714,42 @@ export function LobbyShell() {
               </button>
             );
           })}
+          {isGm && overlay && (
+            <button
+              type="button"
+              disabled={savingGlobalLock}
+              onClick={() => void handleToggleGlobalMoveLock()}
+              className={`flex w-full items-center justify-between gap-3 rounded-xl border p-3 text-left transition ${
+                overlay.room_v2.global_move_locked
+                  ? 'border-red-500/40 bg-red-500/10'
+                  : 'border-zinc-800 bg-zinc-950/60 hover:border-zinc-700'
+              }`}
+            >
+              <div>
+                <p className="text-xs font-semibold text-zinc-100">
+                  Travar movimento global (V2)
+                </p>
+                {!compact && (
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    Impede todos os jogadores de mover tokens no mapa.
+                  </p>
+                )}
+              </div>
+              <span
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
+                  overlay.room_v2.global_move_locked
+                    ? 'bg-red-400 text-zinc-950'
+                    : 'bg-zinc-800 text-zinc-400'
+                }`}
+              >
+                {savingGlobalLock
+                  ? '...'
+                  : overlay.room_v2.global_move_locked
+                    ? 'ON'
+                    : 'OFF'}
+              </span>
+            </button>
+          )}
         </div>
       </section>
     );
@@ -956,85 +1110,87 @@ export function LobbyShell() {
           </div>
         </div>
 
-        {effectiveMode !== 'split' && (
-          <div className="mx-auto flex max-w-6xl flex-wrap gap-1 px-4 pb-2.5">
-            <button
-              type="button"
-              onClick={() => setView('main')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                view === 'main'
-                  ? 'bg-zinc-800 text-amber-300'
-                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-              }`}
-            >
-              <ScrollText className="h-3.5 w-3.5" />
-              {effectiveMode === 'gm' ? `Fichas (${all_characters.length})` : 'Minha Ficha'}
-            </button>
+        <div
+          className={`mx-auto flex flex-wrap gap-1 px-4 pb-2.5 ${
+            effectiveMode === 'split' ? 'max-w-360' : 'max-w-6xl'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={() => setView('main')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              view === 'main'
+                ? 'bg-zinc-800 text-amber-300'
+                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+            }`}
+          >
+            <ScrollText className="h-3.5 w-3.5" />
+            {effectiveMode === 'player' ? 'Minha Ficha' : `Fichas (${all_characters.length})`}
+          </button>
 
-            <button
-              type="button"
-              onClick={() => setView('board')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                view === 'board'
-                  ? 'bg-zinc-800 text-amber-300'
-                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-              }`}
-            >
-              <MapIcon className="h-3.5 w-3.5" />
-              Tabuleiro
-            </button>
+          <button
+            type="button"
+            onClick={() => setView('board')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              view === 'board'
+                ? 'bg-zinc-800 text-amber-300'
+                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+            }`}
+          >
+            <MapIcon className="h-3.5 w-3.5" />
+            Tabuleiro
+          </button>
 
-            {isGm && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setView('studio')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                    view === 'studio'
-                      ? 'bg-zinc-800 text-amber-300'
-                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                  }`}
-                >
-                  <Wrench className="h-3.5 w-3.5" />
-                  Estúdio
-                </button>
+          {isGm && (
+            <>
+              <button
+                type="button"
+                onClick={() => setView('studio')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  view === 'studio'
+                    ? 'bg-zinc-800 text-amber-300'
+                    : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                }`}
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                Estúdio
+              </button>
 
-                <button
-                  type="button"
-                  onClick={() => setView('rules')}
-                  className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                    view === 'rules'
-                      ? 'bg-zinc-800 text-amber-300'
-                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                  }`}
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  Regras & Presets
-                </button>
-              </>
-            )}
+              <button
+                type="button"
+                onClick={() => setView('rules')}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                  view === 'rules'
+                    ? 'bg-zinc-800 text-amber-300'
+                    : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                }`}
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5" />
+                Regras & Presets
+              </button>
+            </>
+          )}
 
-            <button
-              type="button"
-              onClick={() => setView('table')}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
-                view === 'table'
-                  ? 'bg-zinc-800 text-amber-300'
-                  : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-              }`}
-            >
-              <Users className="h-3.5 w-3.5" />
-              {effectiveMode === 'gm'
-                ? 'Mesa & Opções'
-                : `Mesa & Aliados (${visibleAllies.length})`}
-            </button>
-          </div>
-        )}
+          <button
+            type="button"
+            onClick={() => setView('table')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+              view === 'table'
+                ? 'bg-zinc-800 text-amber-300'
+                : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+            }`}
+          >
+            <Users className="h-3.5 w-3.5" />
+            {effectiveMode === 'player'
+              ? `Mesa & Aliados (${visibleAllies.length})`
+              : 'Mesa & Opções'}
+          </button>
+        </div>
       </header>
 
       <main
         className={`mx-auto space-y-5 px-4 py-6 ${
-          effectiveMode === 'split' ? 'max-w-360' : 'max-w-6xl'
+          effectiveMode === 'split' || view === 'board' ? 'max-w-360' : 'max-w-6xl'
         }`}
       >
         {(error || actionError) && (
@@ -1069,26 +1225,35 @@ export function LobbyShell() {
           </div>
         )}
 
-        {effectiveMode !== 'split' && view === 'board' && (
-          <SceneBoard
+        {view === 'board' && (
+          <BoardPage
             creds={creds}
+            me={me}
             isGm={isGm}
-            scene={snapshot.active_scene}
+            room={room}
+            overlay={overlay}
+            scenes={snapshot.all_scenes}
+            activeScene={snapshot.active_scene}
             tokens={snapshot.tokens}
+            customClocks={snapshot.custom_clocks}
+            conditions={snapshot.conditions}
+            rollLogs={snapshot.roll_logs}
+            prompts={snapshot.prompts}
             myCharacter={ownCharacter}
-            allCharacters={isGm ? all_characters : undefined}
+            allCharacters={isGm ? all_characters : []}
             allySummaries={snapshot.ally_summaries}
             participants={participants}
-            showAllyHealth={room.settings.show_ally_health}
             rulesConfig={rulesConfig}
             onRefresh={handleRefreshVoid}
+            onRoomUpdated={handleRoomUpdated}
+            onOverlayUpdated={setOverlay}
             onTokenUpdated={handleTokenUpdated}
             onCharacterUpdated={handleCharacterSaved}
             onOpenStudio={isGm ? () => setView('studio') : undefined}
           />
         )}
 
-        {effectiveMode !== 'split' && view === 'studio' && isGm && (
+        {view === 'studio' && isGm && (
            <SceneStudio
              creds={creds}
              roomId={room.id}
@@ -1097,6 +1262,7 @@ export function LobbyShell() {
              room={room}
              templates={snapshot.entity_templates}
              tokens={snapshot.tokens}
+             tokensV2={overlay?.tokens_v2}
              characters={all_characters}
              customClocks={snapshot.custom_clocks}
              conditions={snapshot.conditions}
@@ -1111,7 +1277,7 @@ export function LobbyShell() {
          )}
 
          
-        {effectiveMode !== 'split' && view === 'rules' && isGm && (
+        {view === 'rules' && isGm && (
           <RulesPresetsPanel
             creds={creds}
             room={room}
@@ -1122,7 +1288,7 @@ export function LobbyShell() {
           />
         )}
 
-        {effectiveMode === 'split' && (
+        {effectiveMode === 'split' && view === 'main' && (
           <div className="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
             <div className="min-w-0 space-y-4">
               {selectedCharacter && selectedCharacter.participant_id !== me.id ? (
@@ -1178,6 +1344,13 @@ export function LobbyShell() {
               {renderRoomSettingsCard(true)}
               {renderParticipantsCard(true)}
             </aside>
+          </div>
+        )}
+
+        {effectiveMode === 'split' && view === 'table' && (
+          <div className="grid gap-5 md:grid-cols-2">
+            {renderParticipantsCard(false)}
+            {renderRoomSettingsCard(false)}
           </div>
         )}
 
@@ -1245,41 +1418,6 @@ export function LobbyShell() {
           </>
         )}
       </main>
-
-      {isGm && effectiveMode === 'split' && splitRulesOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/75 p-4 backdrop-blur-sm"
-          onClick={() => setSplitRulesOpen(false)}
-        >
-          <div
-            className="my-6 w-full max-w-4xl space-y-4 rounded-2xl border border-zinc-700 bg-zinc-950 p-5 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-              <h2 className="flex items-center gap-2 text-sm font-bold text-zinc-100">
-                <SlidersHorizontal className="h-4 w-4 text-amber-400" />
-                Regras & Presets da Sala
-              </h2>
-              <button
-                type="button"
-                onClick={() => setSplitRulesOpen(false)}
-                className="rounded-lg border border-zinc-700 bg-zinc-900 p-1.5 text-zinc-300 hover:border-zinc-500 hover:text-white"
-                aria-label="Fechar painel de regras"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <RulesPresetsPanel
-              creds={creds}
-              room={room}
-              presets={rulePresets}
-              onRoomUpdated={handleRoomUpdated}
-              onRulesConfigUpdated={handleRulesConfigUpdated}
-              onPresetsRefresh={handleRefreshVoid}
-            />
-          </div>
-        </div>
-      )}
 
       <InspectCardModal
         target={inspectTarget}

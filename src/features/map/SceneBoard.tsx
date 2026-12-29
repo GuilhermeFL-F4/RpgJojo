@@ -5,6 +5,7 @@ import {
   Eye,
   EyeOff,
   Loader2,
+  Lock,
   Map as MapIcon,
   Plus,
   Radar,
@@ -16,7 +17,6 @@ import type {
   AllySummary,
   Character,
   CharacterVisibility,
-  EntityType,
   ParticipantPublic,
   RoomRulesConfig,
   Scene,
@@ -24,7 +24,9 @@ import type {
   TokenVisibility,
   ZoneKey,
 } from '../../types';
-import { api, type SessionCreds } from '../../lib/supabase';
+import { api, type SceneTokenV2, type SessionCreds } from '../../lib/supabase';
+import { GENERIC_SPAWNERS } from '../../lib/spawners';
+import { estimateZonesMovedByDistance } from '../../lib/rules/zones';
 import {
   InspectCardModal,
   inspectFromAlly,
@@ -39,6 +41,8 @@ interface SceneBoardProps {
   isGm: boolean;
   scene: Scene | null;
   tokens: SceneToken[];
+  tokensV2?: SceneTokenV2[];
+  globalMoveLocked?: boolean;
   myCharacter: Character | null;
   allCharacters?: Character[];
   allySummaries?: AllySummary[];
@@ -50,19 +54,6 @@ interface SceneBoardProps {
   onCharacterUpdated?: (updated: Character) => void;
   onOpenStudio?: () => void;
 }
-
-const GENERIC_SPAWNERS: ReadonlyArray<{
-  entity_type: EntityType;
-  icon_key: string;
-  label: string;
-  color: string;
-}> = [
-  { entity_type: 'npc', icon_key: 'civil', label: 'Civil', color: '#38bdf8' },
-  { entity_type: 'enemy', icon_key: 'ameaca', label: 'Ameaça', color: '#ef4444' },
-  { entity_type: 'prop', icon_key: 'objeto', label: 'Objeto', color: '#a1a1aa' },
-  { entity_type: 'item', icon_key: 'item', label: 'Item Pegável', color: '#10b981' },
-  { entity_type: 'area', icon_key: 'perigo', label: 'Área / Perigo', color: '#f97316' },
-];
 
 const ZONE_MAX_METERS: Record<ZoneKey, number> = {
   colado: 2,
@@ -106,6 +97,8 @@ export function SceneBoard({
   isGm,
   scene,
   tokens,
+  tokensV2 = [],
+  globalMoveLocked = false,
   myCharacter,
   allCharacters,
   allySummaries,
@@ -156,6 +149,27 @@ export function SceneBoard({
         ? (tokens.find((t) => t.entity_type === 'character' && t.ref_id === myCharacter.id) ?? null)
         : null,
     [tokens, myCharacter],
+  );
+
+  const tokenV2Map = useMemo(() => {
+    const map = new Map<string, SceneTokenV2>();
+    for (const tok of tokensV2) {
+      map.set(tok.id, tok);
+    }
+    return map;
+  }, [tokensV2]);
+
+  const extraMarkersV2 = useMemo(() => {
+    if (!scene) return [];
+    const baseIds = new Set(tokens.map((t) => t.id));
+    return tokensV2.filter(
+      (t) => t.scene_id === scene.id && !baseIds.has(t.id) && (isGm || t.visibility_scope !== 'gm_only'),
+    );
+  }, [scene, tokens, tokensV2, isGm]);
+
+  const selectedTokenV2 = useMemo(
+    () => (selectedTokenId ? (tokenV2Map.get(selectedTokenId) ?? null) : null),
+    [selectedTokenId, tokenV2Map],
   );
 
   const columns = useMemo(() => {
@@ -253,6 +267,8 @@ export function SceneBoard({
 
   function canMoveToken(tok: SceneToken): boolean {
     if (isGm) return true;
+    if (globalMoveLocked) return false;
+    if (tokenV2Map.get(tok.id)?.is_pos_locked) return false;
     return Boolean(myCharacter && tok.entity_type === 'character' && tok.ref_id === myCharacter.id);
   }
 
@@ -349,17 +365,27 @@ export function SceneBoard({
   async function handleStageClick(e: MouseEvent<HTMLDivElement>) {
     if (!moveArmed || !selectedToken || !stageRef.current || !canMoveToken(selectedToken)) return;
     const rect = stageRef.current.getBoundingClientRect();
-    const xPct = Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100));
-    const yPct = Math.min(100, Math.max(0, ((e.clientY - rect.top) / rect.height) * 100));
+    const xPct = Number(
+      Math.min(100, Math.max(0, ((e.clientX - rect.left) / rect.width) * 100)).toFixed(2),
+    );
+    const yPct = Number(
+      Math.min(100, Math.max(0, ((e.clientY - rect.top) / rect.height) * 100)).toFixed(2),
+    );
+    const distMeters = distanceMetersBetween(
+      selectedToken,
+      { ...selectedToken, x_pct: xPct, y_pct: yPct },
+      activeScene,
+    );
+    const zonesMoved = isGm ? 0 : estimateZonesMovedByDistance(distMeters);
 
     setBusyId(selectedToken.id);
     setError(null);
     try {
-      await api.moveToken(creds, {
+      await api.moveTokenV2(creds, {
         tokenId: selectedToken.id,
-        xPct: Number(xPct.toFixed(2)),
-        yPct: Number(yPct.toFixed(2)),
-        zonesMoved: 1,
+        xPct,
+        yPct,
+        zonesMoved,
       });
       setMoveArmed(false);
       await onRefresh();
@@ -601,6 +627,9 @@ export function SceneBoard({
                 const isHidden = tok.reveal_layer === 0;
                 const visibleLabel = getVisibleLabel(tok);
                 const showImg = canShowPortrait(tok);
+                const v2 = tokenV2Map.get(tok.id);
+                const isGmOnly = v2?.visibility_scope === 'gm_only';
+                const isOwnerOnly = v2?.visibility_scope === 'owner_and_gm';
 
                 return (
                   <button
@@ -612,32 +641,78 @@ export function SceneBoard({
                       setMoveArmed(false);
                     }}
                     className={`group absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-1 transition ${
-                      isHidden ? 'opacity-50' : ''
+                      isHidden || (isGm && isGmOnly) ? 'opacity-50' : ''
                     }`}
                     style={{ left: `${tok.x_pct}%`, top: `${tok.y_pct}%` }}
                   >
-                    <span
-                      className={`flex h-9 w-9 items-center justify-center overflow-hidden rounded-full border-2 text-xs font-black text-zinc-950 shadow-lg ${
-                        isSelected ? 'scale-110 ring-2 ring-amber-300' : 'border-white/70'
-                      }`}
-                      style={{ backgroundColor: tok.color || '#7c3aed' }}
-                    >
-                      {showImg && tok.image_url ? (
-                        <img
-                          src={tok.image_url}
-                          alt={visibleLabel}
-                          className="h-full w-full object-cover"
-                        />
-                      ) : (
-                        visibleLabel.slice(0, 2).toUpperCase()
+                    <span className="relative">
+                      <span
+                        className={`flex h-9 w-9 items-center justify-center overflow-hidden rounded-full border-2 text-xs font-black text-zinc-950 shadow-lg ${
+                          isSelected
+                            ? 'scale-110 ring-2 ring-amber-300'
+                            : v2?.stand_summoned
+                              ? 'border-white/70 ring-2 ring-purple-400/80'
+                              : 'border-white/70'
+                        }`}
+                        style={{ backgroundColor: tok.color || '#7c3aed' }}
+                      >
+                        {showImg && tok.image_url ? (
+                          <img
+                            src={tok.image_url}
+                            alt={visibleLabel}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          visibleLabel.slice(0, 2).toUpperCase()
+                        )}
+                      </span>
+                      {v2?.is_pos_locked && (
+                        <span
+                          className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-zinc-900 bg-amber-400 text-zinc-950"
+                          title="Posição travada pelo Mestre"
+                        >
+                          <Lock className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                      {((isGm && isGmOnly) || isOwnerOnly) && (
+                        <span
+                          className="absolute -left-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full border border-zinc-900 bg-zinc-950 text-sky-300"
+                          title={isGmOnly ? 'Apenas Mestre' : 'Dono e Mestre'}
+                        >
+                          <EyeOff className="h-2.5 w-2.5" />
+                        </span>
                       )}
                     </span>
                     <span className="max-w-25 truncate rounded bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-100">
                       {visibleLabel}
                     </span>
+                    {v2 && v2.colony_current !== null && v2.colony_max !== null && (
+                      <span className="rounded bg-purple-950/90 px-1 py-0.5 font-mono text-[8px] font-bold text-purple-200">
+                        {v2.colony_current}/{v2.colony_max}
+                      </span>
+                    )}
                   </button>
                 );
               })}
+
+              {extraMarkersV2.map((marker) => (
+                <div
+                  key={`v2_${marker.id}`}
+                  title={`${marker.label} · ${marker.visibility_scope}`}
+                  className="pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-0.5 opacity-85"
+                  style={{ left: `${marker.x_pct}%`, top: `${marker.y_pct}%` }}
+                >
+                  <span
+                    className="flex h-7 w-7 items-center justify-center rounded-md border-2 border-dashed border-sky-300 text-[10px] font-black text-zinc-950 shadow"
+                    style={{ backgroundColor: marker.color || '#38bdf8' }}
+                  >
+                    {marker.label.slice(0, 2).toUpperCase()}
+                  </span>
+                  <span className="max-w-24 truncate rounded bg-zinc-950/90 px-1.5 py-0.5 text-[8px] font-semibold text-sky-200">
+                    {marker.label}
+                  </span>
+                </div>
+              ))}
             </div>
 
             {moveArmed && selectedToken && (
@@ -667,6 +742,67 @@ export function SceneBoard({
 
                 {selectedToken.layer_1 && (isGm || canInspectToken(selectedToken)) && (
                   <p className="text-xs text-zinc-300">{selectedToken.layer_1}</p>
+                )}
+
+                {!isGm &&
+                  myCharacter &&
+                  selectedToken.entity_type === 'character' &&
+                  selectedToken.ref_id === myCharacter.id &&
+                  (globalMoveLocked || selectedTokenV2?.is_pos_locked) && (
+                    <p className="inline-flex w-full items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] font-semibold text-amber-200">
+                      <Lock className="h-3.5 w-3.5 shrink-0" />
+                      {globalMoveLocked
+                        ? 'Movimento global travado pelo Mestre.'
+                        : 'A posição deste token está travada.'}
+                    </p>
+                  )}
+
+                {selectedTokenV2 && (
+                  <div className="grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-950/60 px-2.5 py-2 text-[10px] text-zinc-300">
+                    <span>
+                      Stand:{' '}
+                      <strong className="text-zinc-100">
+                        {selectedTokenV2.stand_projected
+                          ? 'Projetado'
+                          : selectedTokenV2.stand_summoned
+                            ? 'Invocado'
+                            : 'Recolhido'}
+                      </strong>
+                    </span>
+                    <span>
+                      Posição:{' '}
+                      <strong
+                        className={
+                          selectedTokenV2.is_pos_locked
+                            ? 'text-amber-300'
+                            : 'text-zinc-100'
+                        }
+                      >
+                        {selectedTokenV2.is_pos_locked ? 'Travada' : 'Livre'}
+                      </strong>
+                    </span>
+                    {(isGm || selectedTokenV2.visibility_scope === 'owner_and_gm') && (
+                      <span className="col-span-2">
+                        Visibilidade V2:{' '}
+                        <strong className="text-sky-300">
+                          {selectedTokenV2.visibility_scope === 'gm_only'
+                            ? 'Só Mestre'
+                            : selectedTokenV2.visibility_scope === 'owner_and_gm'
+                              ? 'Dono + Mestre'
+                              : 'Público'}
+                        </strong>
+                      </span>
+                    )}
+                    {selectedTokenV2.colony_current !== null &&
+                      selectedTokenV2.colony_max !== null && (
+                        <span className="col-span-2">
+                          Colônia:{' '}
+                          <strong className="text-purple-200">
+                            {selectedTokenV2.colony_current}/{selectedTokenV2.colony_max}
+                          </strong>
+                        </span>
+                      )}
+                  </div>
                 )}
 
                 <div className="flex flex-wrap gap-2">
@@ -780,6 +916,20 @@ export function SceneBoard({
                             style={{ backgroundColor: tok.color || '#7c3aed' }}
                           />
                           <span className="truncate font-semibold">{getVisibleLabel(tok)}</span>
+                          {tokenV2Map.get(tok.id)?.is_pos_locked && (
+                            <Lock className="h-3 w-3 shrink-0 text-amber-400" />
+                          )}
+                          {(() => {
+                            const v2 = tokenV2Map.get(tok.id);
+                            if (!v2 || v2.colony_current === null || v2.colony_max === null) {
+                              return null;
+                            }
+                            return (
+                              <span className="shrink-0 rounded bg-purple-950/90 px-1 py-0.5 font-mono text-[9px] font-bold text-purple-200">
+                                {v2.colony_current}/{v2.colony_max}
+                              </span>
+                            );
+                          })()}
                         </div>
                         {inspectable && (
                           <button

@@ -128,8 +128,20 @@ export function canMoveToken(params: {
   conditions: Condition[];
   myCharId?: string | null;
   myParticipantId?: string | null;
+  globalMoveLocked?: boolean;
+  isPosLocked?: boolean;
 }): PermissionCheckResult {
-  const { role, token, room, combat, conditions, myCharId, myParticipantId } = params;
+  const {
+    role,
+    token,
+    room,
+    combat,
+    conditions,
+    myCharId,
+    myParticipantId,
+    globalMoveLocked = false,
+    isPosLocked = false,
+  } = params;
 
   if (role === 'gm') {
     return { allowed: true };
@@ -137,6 +149,14 @@ export function canMoveToken(params: {
 
   if (token.entity_type !== 'character' || !myCharId || token.ref_id !== myCharId) {
     return { allowed: false, reason: 'Você só pode mover o seu próprio personagem.' };
+  }
+
+  if (globalMoveLocked) {
+    return { allowed: false, reason: 'O Mestre travou globalmente o movimento na cena.' };
+  }
+
+  if (isPosLocked) {
+    return { allowed: false, reason: 'A posição deste token foi travada pelo Mestre.' };
   }
 
   if (
@@ -297,6 +317,7 @@ export function canFinalizeCharacter(
 const RPC_ERROR_PT: Record<string, string> = {
   UNAUTHORIZED: 'Sessão inválida ou expirada. Entre novamente na sala.',
   FORBIDDEN_GM_ONLY: 'Ação exclusiva do Mestre.',
+  FORBIDDEN_MOVE: 'Você não tem permissão para mover este token.',
   FORBIDDEN: 'Você não tem permissão para essa ação.',
   ROOM_NOT_FOUND: 'Sala não encontrada. Confira o código digitado.',
   ROOM_CODE_TAKEN: 'Esse código de sala já existe. Escolha outro.',
@@ -333,6 +354,26 @@ const RPC_ERROR_PT: Record<string, string> = {
   CANNOT_MODIFY_SYSTEM_PRESET: 'Presets oficiais não podem ser editados; salve como um novo preset.',
   CANNOT_DELETE_SYSTEM_PRESET: 'Presets oficiais do sistema não podem ser excluídos.',
   INVALID_PRESET_NAME: 'Informe um nome para salvar o preset de regras.',
+  INVALID_VERDICT: 'Veredito inválido para julgar o uso secreto.',
+  PROMPT_NOT_FOUND_OR_RESOLVED: 'Esse aviso não foi encontrado ou já foi resolvido.',
+  TAG_NOT_FOUND: 'Tag narrativa não encontrada.',
+  INVALID_VISIBILITY_SCOPE: 'Escopo de visibilidade inválido.',
+  NO_ACTIVE_SCENE: 'Não há cenário ativo na sala no momento.',
+  TOKEN_NOT_FOUND: 'Token não encontrado no cenário.',
+  MAIN_ACTION_ALREADY_USED: 'Você já gastou sua Ação Principal neste turno.',
+  MYSTERY_BUDGET_EXCEEDED: 'Limite de deslocamento do modo Mistério atingido.',
+  TOKEN_POSITION_LOCKED: 'A posição deste token está travada pelo Mestre.',
+  MISSING_TITLE: 'Informe um título para a ação.',
+  MISSING_DESCRIPTION: 'Descreva a ação antes de enviar.',
+  MISSING_ITEM_NAME: 'Informe o nome do item.',
+  MISSING_KAKUGO_REASON: 'Explique brevemente como o Kakugo muda a cena.',
+  INVALID_DECISION: 'Decisão inválida para esta solicitação.',
+  INVALID_ACTION_INTENT: 'Intenção de ação inválida.',
+  SECRET_PREP_NOT_ACTIVE: 'Esta preparação secreta não está mais ativa.',
+  CONDITION_BLOCKS_STAND: 'Uma condição ativa impede você de invocar o Stand agora.',
+  CANNOT_UPGRADE_BLIND_ROLL: 'Rolagens cegas não podem ser alteradas com Kakugo.',
+  ROLL_NOT_FOUND: 'Rolagem não encontrada.',
+  INVALID_MODE: 'Modo de sala inválido.',
 };
 
 export function translateRpcError(rawMessage: string): string {
